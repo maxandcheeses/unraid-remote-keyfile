@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>remote-keyfile-keyserver</Name>
+  <Repository>ghcr.io/maxandcheeses/remote-keyfile-keyserver:latest</Repository>
+  <Registry>https://github.com/maxandcheeses/unraid-remote-keyfile/pkgs/container/remote-keyfile-keyserver</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/maxandcheeses/unraid-remote-keyfile/issues</Support>
+  <Project>https://github.com/maxandcheeses/unraid-remote-keyfile/tree/main/keyserver</Project>
+  <Overview>Key server for the Remote Keyfile plugin: holds each Unraid server's array passphrase and hands it out at boot over mutual TLS 1.3, so encrypted arrays start without anyone typing it. Run it on a different machine from the Unraid servers it unlocks (their arrays, and so their Docker, are still locked at boot). Each passphrase is stored only encrypted to its Unraid server's own key: the key server can't read it, and its data alone gives nothing away. Web UI (HTTPS, admin password) to add servers with two one-time pairing codes, renew certificates and manage the CA; also a command line. The first web UI password is printed to the container log until you set your own. Server names is required: the address(es) the Unraid servers use to reach this container, for example this machine's IP.</Overview>
+  <Requires>The Remote Keyfile plugin on each Unraid server to unlock. Run this container on a different machine.</Requires>
+  <Category>Security: Tools:Utilities</Category>
+  <WebUI>https://[IP]:[PORT:8444]/</WebUI>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-servers.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-renew.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-settings.png</Screenshot>
+  <Icon>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/icon.svg</Icon>
+  <ExtraParams></ExtraParams>
+  <Config Name="Server names" Target="SERVER_NAMES" Default="" Mode="" Description="Required. The host names and/or IP addresses the Unraid servers use to reach this key server, comma-separated (they go into its certificate). With bridge networking: this machine's address, e.g. 192.168.1.50." Type="Variable" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="API port" Target="8443" Default="8443" Mode="tcp" Description="Key service (mutual TLS). The plugin's API port." Type="Port" Display="always" Required="true" Mask="false">8443</Config>
+  <Config Name="Web UI port" Target="8444" Default="8444" Mode="tcp" Description="Web UI (HTTPS, admin password)." Type="Port" Display="always" Required="true" Mask="false">8444</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/remote-keyfile-keyserver" Mode="rw" Description="The CA, server certificate, admin password hash and each server's encrypted passphrase. Back it up: without the CA every Unraid server has to pair again." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/remote-keyfile-keyserver</Config>
+  <Config Name="CA lifetime (years)" Target="CA_YEARS" Default="20" Mode="" Description="Lifetime of the CA created at first start, 2 to 50 years. Choose before the first start: later CAs follow Lifetime of new CAs in the web UI (Settings), and the CA rolls over on its own before it expires." Type="Variable" Display="always" Required="false" Mask="false">20</Config>
+  <Config Name="Allowed IPs" Target="ALLOWED_IPS" Default="" Mode="" Description="Optional. Comma-separated addresses or CIDRs allowed to connect (both ports), e.g. 192.168.1.0/24. Empty: any." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Public URL" Target="PUBLIC_URL" Default="" Mode="" Description="Optional. The API address shown to users and put in bundles, if the port is mapped to a different one, e.g. https://192.168.1.50:9443." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Rate limit" Target="RATE_LIMIT" Default="10" Mode="" Description="Requests per minute per IP on the API port." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
+</Container>

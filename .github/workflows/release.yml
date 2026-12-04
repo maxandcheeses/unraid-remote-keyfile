@@ -1,0 +1,114 @@
+name: Release
+# Push a tag v<version> (matching build.sh and the .plg) to release both parts with that version:
+#   - the plugin: a GitHub Release with the .txz and .plg; pkgMD5 in the .plg on main is set if it differs
+#   - the key server: ghcr.io/<owner>/remote-keyfile-keyserver:<version> and :latest (amd64 and arm64)
+# Run it by hand (Actions > Release > Run workflow) for a dry run: builds only, plugin files kept as an artifact.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version
+        id: v
+        run: echo "version=$(.github/scripts/check-version.sh)" >> "$GITHUB_OUTPUT"
+      - name: Smoke test
+        run: tests/smoke/run.sh
+
+  plugin:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        id: build
+        env:
+          V: ${{ needs.test.outputs.version }}
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) ./build.sh
+          PKG="remote-keyfile-$V-noarch.txz"
+          MD5=$(md5sum "$PKG" | cut -d' ' -f1)
+          echo "md5=$MD5" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          cp "$PKG" out/
+          sed "s|<!ENTITY pkgMD5 *\"[^\"]*\">|<!ENTITY pkgMD5    \"$MD5\">|" remote-keyfile.plg > out/remote-keyfile.plg
+          grep -q "\"$MD5\"" out/remote-keyfile.plg
+          # Release notes: the newest CHANGES entry (first ### heading up to the next one).
+          awk '/<CHANGES>/{c=1;next} /<\/CHANGES>/{c=0} c&&/^###/{n++;next} c&&n==1' remote-keyfile.plg > out/notes.md
+          echo "MD5 $MD5"; cat out/notes.md
+
+      - name: Keep files (dry run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-keyfile-${{ needs.test.outputs.version }}
+          path: out/
+
+      - name: Set pkgMD5 on main
+        if: github.ref_type == 'tag'
+        env:
+          V: ${{ needs.test.outputs.version }}
+          MD5: ${{ steps.build.outputs.md5 }}
+        run: |
+          git fetch -q origin main && git checkout -q -B main origin/main
+          MAIN_V=$(sed -n 's/.*<!ENTITY version *"\([^"]*\)">.*/\1/p' remote-keyfile.plg)
+          if [ "$MAIN_V" != "$V" ]; then echo "main is at $MAIN_V, not $V: leaving its pkgMD5 alone"; exit 0; fi
+          sed -i "s|<!ENTITY pkgMD5 *\"[^\"]*\">|<!ENTITY pkgMD5    \"$MD5\">|" remote-keyfile.plg
+          if git diff --quiet; then echo "pkgMD5 already $MD5"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Set pkgMD5 for v$V"
+          git push -q origin main
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.txz out/remote-keyfile.plg --clobber
+          else
+            gh release create "$TAG" out/*.txz out/remote-keyfile.plg --title "$TAG" --notes-file out/notes.md
+          fi
+
+  keyserver-image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image name
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/remote-keyfile-keyserver" >> "$GITHUB_OUTPUT"
+      - name: Build (and push for a tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: keyserver
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          build-args: VERSION=${{ needs.test.outputs.version }}
+          tags: |
+            ${{ steps.img.outputs.name }}:${{ needs.test.outputs.version }}
+            ${{ steps.img.outputs.name }}:latest

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Plugin>
+  <Name>Remote Keyfile</Name>
+  <PluginAuthor>Maxwell Luong</PluginAuthor>
+  <PluginURL>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg</PluginURL>
+  <Support>https://github.com/maxandcheeses/unraid-remote-keyfile/issues</Support>
+  <Project>https://github.com/maxandcheeses/unraid-remote-keyfile</Project>
+  <Icon>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/icon.svg</Icon>
+  <Overview>Unlocks an encrypted Unraid array at boot, without anyone typing the passphrase. The plugin fetches this server's passphrase from a Remote Keyfile key server over mutual TLS 1.3, checks it against an encrypted disk, lets the array start, and deletes it the moment the array is up. Boot never waits for it, and nothing is requested once the array is unlocked. The key server stores the passphrase only encrypted to this server's own key, so it can't read it. Pairing uses two one-time codes; certificates renew themselves and the key server's CA rolls over on its own. Requires the Remote Keyfile key server (a Docker container, also in Community Applications) running on another machine: not on the server it unlocks, whose array is still locked at boot. Configure it in Settings, User Utilities, Remote Keyfile.</Overview>
+  <Requires>The Remote Keyfile key server, running on a different machine (another Unraid server or any Docker host).</Requires>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/status.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/pairing.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/boot.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/log.png</Screenshot>
+  <Category>Security: Tools:Utilities</Category>
+  <License>GPL-3.0</License>
+  <MinVer>6.12.0</MinVer>
+</Plugin>

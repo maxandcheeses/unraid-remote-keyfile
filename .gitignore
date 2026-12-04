@@ -1,0 +1,8 @@
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+*.txz
+__pycache__/
+*.pyc
+.DS_Store
+._*
+keyserver/data/

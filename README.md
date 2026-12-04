@@ -1,0 +1,242 @@
+# Remote Keyfile
+
+Unlocks an encrypted Unraid array at boot, so it starts without anyone typing the passphrase. Two parts,
+both in this repository:
+
+- **The plugin** (on each Unraid server to unlock) fetches that server's passphrase at boot over mutual
+  TLS 1.3, checks it, lets the array start, and deletes it again.
+- **The key server** ([`keyserver/`](keyserver/README.md), a Docker container) holds the passphrases, each
+  one encrypted to its Unraid server's own key, so the key server itself can't read them. It has a web UI
+  and a command line.
+
+They speak one fixed protocol: [PROTOCOL.md](PROTOCOL.md).
+
+> **Run the key server on a different machine** from the Unraid servers it unlocks: another Unraid server,
+> a NAS, a Raspberry Pi, any Docker host. A server's own Docker lives on its array, which is still locked at
+> boot.
+
+![Status: key server, pairing, certificate expiry, array state, Test](docs/screenshots/status.png)
+
+<details><summary>More screenshots</summary>
+
+![Key server and pairing](docs/screenshots/pairing.png)
+![At boot settings](docs/screenshots/boot.png)
+![Recent log](docs/screenshots/log.png)
+
+</details>
+
+## How it works
+
+### The big picture
+
+Your Unraid server's disks are encrypted. Normally someone has to type the passphrase after every boot.
+With Remote Keyfile, a second machine (the **key server**) hands it over automatically, but only to your
+Unraid server, and only while the disks are still locked.
+
+```mermaid
+flowchart LR
+    subgraph U["🖥️ Your Unraid server"]
+        P["Remote Keyfile plugin"]
+        K["🔑 Its own private key<br/>(on the flash drive)"]
+        D[("🔒 Encrypted array")]
+    end
+    subgraph S["🗄️ Key server (another machine)"]
+        E["📦 The passphrase,<br/>locked to that key"]
+        W["🌐 Web UI: where you add<br/>servers and passphrases"]
+    end
+    P -- "1. 'It's me, may I have my passphrase?'<br/>(mutual TLS: both sides prove who they are)" --> S
+    S -- "2. the locked passphrase" --> P
+    K -. "3. unlocks it" .-> P
+    P -- "4. opens the disks" --> D
+```
+
+- The key server **can't read** the passphrase: it is locked with the Unraid server's private key, and only
+  the Unraid server has that key.
+- The Unraid server **doesn't store** the passphrase: it fetches it at boot and deletes it as soon as the
+  disks are open.
+- So neither machine alone gives the passphrase away. You need both.
+
+### Once: pairing the two
+
+Pairing gives the Unraid server its key and certificate (its "ID card"), and stores the locked passphrase
+on the key server. Each side shows a code that you type into the other, so each knows it is talking to the
+right machine.
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant P as Plugin (Unraid)
+    participant S as Key server
+    You->>P: Enter the key server's address,<br/>press Generate pairing code
+    P-->>You: shows code A
+    You->>S: Add an Unraid server:<br/>name, array passphrase, code A
+    Note over S: makes a key and certificate for that server,<br/>locks the passphrase to it,<br/>keeps only the locked passphrase
+    S-->>You: shows code B
+    S->>P: the certificate and key, sealed with codes A + B
+    You->>P: Enter code B, press Finish pairing
+    Note over P: unseals and installs them:<br/>paired ✅
+```
+
+### Every boot
+
+The plugin never makes the boot wait: it starts a background helper and Unraid carries on booting.
+
+```mermaid
+flowchart TD
+    A([⚡ Unraid boots]) --> B["Plugin starts a helper<br/>in the background"]
+    B --> C{"Are the disks<br/>still locked?"}
+    C -- "No" --> Z1([Nothing to do])
+    C -- "Yes" --> F["Ask the key server<br/>for the passphrase"]
+    F --> G{"Answer?"}
+    G -- "Not reachable yet" --> R["Wait a few seconds,<br/>try again"] --> F
+    G -- "Gave up / refused" --> X
+    G -- "Got it" --> H["Unlock it with this<br/>server's private key"]
+    H --> I{"Does it open<br/>an encrypted disk?"}
+    I -- "No" --> X
+    I -- "Yes" --> J["Put it in memory<br/>as the keyfile"]
+    J --> K["The array starts<br/>(Unraid's autostart, or the plugin)"]
+    K --> L["🗑️ Delete the keyfile"]
+    L --> M([✅ Array running])
+    X["🔔 Notification:<br/>type the passphrase as usual"]
+```
+
+### The certificate's life
+
+The certificate expires (after 1 year by default), so the plugin renews it by itself: same key, same
+passphrase, nothing to pair again.
+
+```mermaid
+flowchart LR
+    A(["✅ Paired"]) --> B["Daily check<br/>(at a random time)"]
+    B --> C{"Close to<br/>expiry?"}
+    C -- "No" --> B
+    C -- "Yes" --> D{"On the key server,<br/>this server is set to…"}
+    D -- "Automatic" --> E["🔄 Renewed"]
+    D -- "Require approval" --> F["Waits until you press<br/>Renew on the key server"] --> E
+    E --> B
+    C -- "Missed it:<br/>expired" --> G(["❌ Refused:<br/>pair again"])
+```
+
+"Close to expiry" means its last 30 days, or the last third of its lifetime if that's shorter. If renewing
+keeps failing, Unraid notifications warn you 14 and 7 days before, then daily from 3 days before.
+
+## Install
+
+1. **Key server:** in Community Applications on another Unraid server, install **remote-keyfile-keyserver**
+   and set *Server names* to that machine's address. Elsewhere, use Docker Compose:
+   [`keyserver/compose.example.yml`](keyserver/compose.example.yml). Open its web UI (port 8444); the
+   first password is in the container log until you set your own.
+2. **Plugin:** in Community Applications on the Unraid server to unlock, install **Remote Keyfile**. Or
+   under Plugins → Install Plugin, paste
+   `https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg`.
+3. **Pair them**, under Settings → User Utilities → Remote Keyfile:
+   1. Enter the **Key server** (host name or IP) and **API port** (8443 unless changed), then press
+      **Generate pairing code**. This shows this server's code.
+   2. In the key server's web UI, under **Add an Unraid server**: a name, the array passphrase and that
+      code. The key server shows its own code.
+   3. Back on Unraid, enter it under **Code shown by the key server** and press **Finish pairing**.
+
+   Both codes are needed, one from each side, so each side knows it is talking to the other. Instead,
+   you can paste a client bundle from the key server. **Test** then checks the whole chain.
+
+**Test** checks the connection and that the key server holds a passphrase for this server; with the array
+stopped it also checks the passphrase against a disk. With the array running it fetches nothing.
+**Verify passphrase** (asked first) checks the passphrase any time, also with the array running: it fetches
+it, tests it against an encrypted disk (`cryptsetup --test-passphrase`, read-only) and deletes it at once.
+
+## What happens at boot
+
+**Boot never waits for it.** Unraid installs plugins before it starts its web server. This plugin's install
+step only starts a detached background worker and returns at once. The worker then:
+
+1. Asks the key server for this server's passphrase, retrying every few seconds for a set time if the key
+   server isn't reachable yet. It asks **only while the array is locked**, never once it is unlocked.
+2. Decrypts it with this server's own private key.
+3. Checks that it opens an encrypted disk (`cryptsetup --test-passphrase`, read-only). It tries each encrypted
+   disk until one opens, so a disk with its own passphrase (Unassigned Devices, a disk from another system)
+   can't make the right one look wrong. A passphrase that opens none is never used.
+4. Places it at `/root/keyfile` (RAM). If it arrived in time, Unraid's own autostart uses it.
+5. If it arrived after the autostart, starts the array (*Late start*), only when Unraid's autostart is **on**,
+   the configuration is valid, no disk is missing and nothing is waiting for a decision on the Main page.
+   Nothing is requested at boot with autostart off or in safe mode. *Check the array first* (off by default)
+   also waits for Unraid to read the disks and check that the array can start before asking.
+6. Deletes the keyfile **the moment the array has started** (all disks unlocked and mounted), or a set
+   number of minutes (default 5) after it arrived if the array doesn't start.
+
+Failures (key server unreachable, certificate refused, wrong passphrase, array not started) send an Unraid
+notification; then the array waits for the passphrase as usual. In safe mode no plugins load.
+
+**Notifications** go through Unraid's own system. Under *Notifications* on the plugin page, tick the
+channels for each kind:
+
+| Kind | Default | Importance |
+|---|---|---|
+| Failures: no passphrase, wrong passphrase, array not started, certificate expired | browser, email, agents | alert |
+| Certificate expiring and not renewed yet | browser, email | warning |
+| Successes: array unlocked, certificate renewed | none | normal |
+
+*Browser* is the popup and the list under the bell. *Email* and *agents* (Discord, Pushover, Telegram and
+others) are delivered as set up under Settings → Notifications; the page warns if a ticked one isn't set up.
+
+## Certificates
+
+**Renewal:** each Unraid server's certificate expires (1 year by default) and an expired one is refused, so
+the plugin renews it itself. A daily job (at a random time) renews it in its last days (30, or a third of its
+lifetime), for the same key, so the passphrase keeps working and nothing is paired again. An Unraid
+notification warns if that keeps failing (14 and 7 days before, then daily from 3), and when it has expired;
+then the server has to pair again. On the key server, a server can be set to need approval for each
+renewal, and **Renew** allows one early.
+
+**CA rollover:** the key server's CA (20 years by default) is replaced on its own before it expires. The
+daily job collects the new CA and the key server switches once every server has it. Nothing to do, unless a
+server is offline for the whole rollover (years); then it has to pair again.
+
+**Changed the array passphrase?** Use *New passphrase* on the key server and *Re-pair* in the plugin.
+
+## Security
+
+- The key server keeps each passphrase only encrypted to that Unraid server's key (RSA-OAEP): no plaintext,
+  no private key. Its data alone gives no passphrases away.
+- Mutual TLS 1.3: the key server answers only certificates it issued and still knows; the plugin checks the
+  key server against the same CA. Pairing uses two one-time codes (80 bits each, 15 minutes, single use).
+- The plugin asks only while the array is locked, and the keyfile lives in RAM for minutes at most. The one
+  exception is **Verify passphrase**, which you press yourself: it holds the passphrase in RAM for a second
+  and logs it.
+- **Whoever has an Unraid flash drive holds that server's certificate**, so they could fetch its passphrase.
+  If a drive is lost, remove that server on the key server. Keep the key server on a network the flash
+  drive's thief can't reach (for example `ALLOWED_IPS`, or a separate network).
+- Until you set your own web UI password, the key server's temporary one is printed in its container log
+  (an accepted trade-off for an easy first login). Set your own right after installing.
+
+More in [keyserver/README.md](keyserver/README.md#security).
+
+## Command line
+
+`remote-keyfile status | test | fetch | check-server [HOST [PORT]] | pair SERVER [--port N] |
+pair-confirm CODE | re-pair | renew | install-bundle FILE | unpair`
+
+## Files
+
+| Path | What |
+|---|---|
+| `/boot/config/plugins/remote-keyfile/remote-keyfile.cfg` | settings |
+| `/boot/config/plugins/remote-keyfile/client.pem`, `ca.pem` | this server's certificate + private key, and the key server's CA(s) |
+| `/boot/config/plugins/remote-keyfile/remote-keyfile.cron` | the daily renewal job |
+| `/var/log/remote-keyfile.log` | log (RAM); also syslog tag `remote-keyfile` |
+| `/root/keyfile` | the passphrase, only while the array is being started |
+
+## Development
+
+- `./build.sh` builds the plugin package. To try it on a server, copy the `.txz` to
+  `/boot/config/plugins/remote-keyfile/`, put its MD5 into `pkgMD5` in `remote-keyfile.plg`, and run
+  `plugin install remote-keyfile.plg`.
+- `tests/smoke/run.sh` runs the plugin script against the real key server image in two containers
+  (Docker): pairing both ways, the passphrase round trip, renewal and a CA rollover. CI runs it on every push.
+- Releasing: bump the version in `build.sh` and `remote-keyfile.plg` (with a CHANGES entry), push, then push
+  the tag `v<version>`. The release workflow publishes the plugin package as a GitHub Release, sets
+  `pkgMD5` on main, and pushes the key server image to `ghcr.io` with the same version. See
+  [AGENTS.md](AGENTS.md).
+
+## License
+
+[GPL-3.0](LICENSE)

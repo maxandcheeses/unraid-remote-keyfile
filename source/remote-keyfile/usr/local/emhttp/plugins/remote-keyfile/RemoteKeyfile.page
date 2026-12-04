@@ -1,0 +1,434 @@
+Menu="Utilities"
+Title="Remote Keyfile"
+Icon="key"
+Markdown="false"
+---
+<?php
+/* Settings -> User Utilities -> Remote Keyfile. Settings come from / go to
+ * /boot/config/plugins/remote-keyfile/remote-keyfile.cfg through include/exec.php. */
+$rkCsrf = $var['csrf_token'] ?? '';
+?>
+<style>
+/* Same conventions as the NVR Footage Retention page: Unraid's own dt/dd rows, controls that belong together in
+   an .rk-row, grey help under them, buttons in .rk-buttons, a grey intro under a section title. */
+/* Rows pushed to the left, like Footage Retention's Notifications / Footage preview: a fixed label column
+   (left-aligned) and the controls right after it. */
+#remote-keyfile dl { display: flex; align-items: baseline; gap: 0 1em; margin: 0.5em 0; }
+#remote-keyfile dl > dt { flex: 0 0 16em !important; width: 16em !important; max-width: none !important; margin: 0 !important;
+  padding: 0 !important; text-align: left !important; float: none !important; }
+#remote-keyfile dl > dd { flex: 1 1 auto !important; width: auto !important; margin: 0 !important; padding: 0 !important;
+  float: none !important; align-items: flex-start; }
+#remote-keyfile .rk-section { margin-top: 1.5em; padding-top: 0.5em; border-top: 1px solid rgba(128,128,128,0.3); font-weight: bold; }
+#remote-keyfile > .rk-section:first-child { margin-top: 0.4em; border-top: 0; }
+#remote-keyfile .rk-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5em 2em; }
+#remote-keyfile .rk-head .rk-grow { flex: 1; }
+#remote-keyfile .rk-head input[type=button] { margin: 0; font-weight: normal; }
+#remote-keyfile .rk-intro { margin: 0.2em 0 0.6em; color: #888; font-size: 0.9em; font-weight: normal; max-width: 60em; }
+#remote-keyfile dd .rk-help { display: block; color: #888; font-size: 0.9em; margin: 3px 0 0; }
+#remote-keyfile dd .rk-help:empty { display: none; }
+#remote-keyfile .rk-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#remote-keyfile .rk-row input, #remote-keyfile .rk-row select { margin: 0; width: auto; }
+#remote-keyfile .rk-row label { margin: 0; display: inline-flex; align-items: center; gap: 5px; }
+#remote-keyfile input[type=number] { width: 7em; }
+#remote-keyfile input.rk-wide, #remote-keyfile textarea.rk-wide { width: 340px; max-width: 100%; }
+#remote-keyfile textarea.rk-bundle { width: 520px; max-width: 100%; font-family: monospace; font-size: 0.85em; }
+#remote-keyfile select { width: auto; min-width: 0; align-self: flex-start;
+  padding-right: 22px; max-width: 100%; }   /* Unraid: 8px padding under its arrow and max 400px clip the text */
+#remote-keyfile .rk-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#remote-keyfile .rk-buttons input[type=button] { width: auto; min-width: 8em; margin: 0; }
+#remote-keyfile .rk-buttons label { margin: 0; display: inline-flex; align-items: center; gap: 5px; color: #888; font-size: 0.9em; }
+#remote-keyfile .rk-note { color: #888; font-size: 0.9em; }
+#remote-keyfile .rk-ok { color: #3c3; } #remote-keyfile .rk-warn { color: #e0a000; } #remote-keyfile .rk-bad { color: #e05d44; }
+#remote-keyfile pre { white-space: pre-wrap; font-family: monospace; font-size: 0.9em; max-height: 22em; overflow: auto;
+                      background: rgba(128,128,128,0.08); padding: 0.6em; border-radius: 4px; margin: 0.4em 0; }
+#remote-keyfile .rk-code { font-size: 1.6em; font-family: monospace; letter-spacing: 0.08em; }
+#remote-keyfile .rk-copy { min-width: 0 !important; padding: 2px 10px !important; font-size: 0.85em; }
+#remote-keyfile .rk-stack { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+#remote-keyfile.rk-off #rk-enabled { color: #e0a000; }
+/* message boxes (a section's results) */
+#remote-keyfile .rk-msg { display: flex; gap: 0.7em; align-items: flex-start; margin: 0.4em 0 0.8em; padding: 8px 12px;
+  border-left: 3px solid; line-height: 1.45; }
+#remote-keyfile .rk-msg i { font-size: 1.2em; line-height: 1.2; }
+#remote-keyfile .rk-msg b { display: block; margin-bottom: 0.15em; }
+#remote-keyfile .rk-msg pre { margin: 0; padding: 0; white-space: pre-wrap; font-family: inherit; background: none; max-height: none; }
+#remote-keyfile .rk-msg.err { border-color: #e05d44; background: rgba(224,93,68,0.1); } #remote-keyfile .rk-msg.err i { color: #e05d44; }
+#remote-keyfile .rk-msg.ok { border-color: #3c3; background: rgba(51,204,51,0.1); } #remote-keyfile .rk-msg.ok i { color: #3c3; }
+#remote-keyfile .rk-msg.warn { border-color: #e0a000; background: rgba(224,160,0,0.1); } #remote-keyfile .rk-msg.warn i { color: #e0a000; }
+</style>
+
+<div id="remote-keyfile">
+<div class="rk-section">Remote Keyfile</div>
+<div class="rk-intro">Unlocks the encrypted array at boot with its passphrase from a Remote Keyfile key server. Boot never waits for it.</div>
+<dl><dt>Enabled:</dt><dd><span class="rk-row"><select id="rk-enabled">
+  <option value="yes">Yes</option><option value="no">No (nothing is fetched at boot)</option></select>
+  <span id="rk-enabled-note" class="rk-note"></span></span>
+  <span class="rk-help">No: the array waits for its passphrase as usual; pairing and settings are kept</span></dd></dl>
+
+<div class="rk-section">Status</div>
+<dl><dt>Key server:</dt><dd><span id="rk-server">loading...</span></dd></dl>
+<dl class="rk-if-paired"><dt>Paired as:</dt><dd><span id="rk-client-name">-</span></dd></dl>
+<dl class="rk-if-paired"><dt>Certificate expires:</dt><dd><span id="rk-client-exp">-</span></dd></dl>
+<dl><dt>Array:</dt><dd><span id="rk-array">-</span></dd></dl>
+<dl><dt>Keyfile on this server:</dt><dd><span id="rk-keyfile">-</span></dd></dl>
+<dl><dt>&nbsp;</dt><dd><div class="rk-buttons">
+  <input type="button" id="rk-test" value="Test" title="checks the connection and that the key server can send the passphrase">
+  <input type="button" id="rk-verify" value="Verify passphrase" title="fetches the passphrase, checks it opens an encrypted disk, deletes it">
+  <input type="button" id="rk-fetch" value="Fetch and unlock now"></div></dd></dl>
+<pre id="rk-output" style="display:none"></pre>
+
+<div class="rk-section">Key server</div>
+<div class="rk-intro">Where this server asks for its passphrase.</div>
+<div id="rk-server-msg" class="rk-msg" style="display:none"></div>
+<dl><dt>Host name or IP:</dt><dd><input type="text" id="rk-cur-host" class="rk-wide" placeholder="keyserver.lan or 10.0.0.5" autocomplete="off">
+  <span class="rk-help" id="rk-cur-help"></span></dd></dl>
+<dl><dt>API port:</dt><dd><input type="number" id="rk-cur-port" value="8443" min="1" max="65535"></dd></dl>
+<dl id="rk-set-row"><dt>&nbsp;</dt><dd><div class="rk-buttons"><input type="button" id="rk-set-server" value="Apply" disabled>
+  <input type="button" id="rk-check-server" value="Test connection"></div></dd></dl>
+
+<div class="rk-section" id="rk-setup-title">Pairing</div>
+<div class="rk-intro">Gives this server its own certificate from the key server: a code from each side, or a pasted bundle.
+  The certificate renews itself before it expires; once expired, pair again. Changed the array passphrase? Pair again after New passphrase on the key server.</div>
+<div id="rk-connect-msg" class="rk-msg" style="display:none"></div>
+<div id="rk-repair-row" style="display:none">
+<dl><dt>Certificate:</dt><dd><div class="rk-buttons"><input type="button" id="rk-renew" value="Renew certificate"></div>
+  <span class="rk-help">renews now if it is due (its last days before expiry; this also happens daily on its own) or if the key server allowed it earlier (Renew there). Same key and passphrase, nothing is paired again</span></dd></dl>
+<dl><dt>Pair again:</dt><dd><div class="rk-buttons"><input type="button" id="rk-repair" value="Re-pair"></div>
+  <span class="rk-help">for a changed array passphrase (New passphrase on the key server): the current certificate stops working as soon as the key server makes the new one</span></dd></dl>
+<dl id="rk-repair-choice" style="display:none"><dt>&nbsp;</dt><dd><div class="rk-buttons">
+  <input type="button" id="rk-repair-gen" value="Generate pairing code"><input type="button" id="rk-repair-paste" value="Paste a bundle"></div>
+  <span class="rk-help">the code pairs with the key server above; the bundle comes from the key server's page</span></dd></dl>
+<dl><dt>Remove:</dt><dd><div class="rk-buttons"><input type="button" id="rk-unpair" value="Delete pairing"></div>
+  <span class="rk-help">removes this server's certificate (the key server's address is kept); the array then needs its passphrase typed at boot</span></dd></dl>
+</div>
+<div id="rk-pair-form">
+<dl id="rk-mode-row"><dt>Set up with:</dt><dd><select id="rk-ks-mode"><option value="pair">Pairing code</option><option value="paste">Paste a client bundle</option></select></dd></dl>
+<div id="rk-ks-pair">
+<dl><dt>&nbsp;</dt><dd><div class="rk-buttons"><input type="button" id="rk-gen" value="Generate pairing code"></div>
+  <span class="rk-help">with the key server above: 1. this server's code goes into the key server's Add an Unraid server, 2. the key server's code comes back here</span></dd></dl>
+</div>
+<div id="rk-ks-paste" style="display:none">
+<dl><dt>Client bundle:</dt><dd><textarea id="rk-bundle" class="rk-bundle" rows="8" placeholder="# Remote Keyfile client bundle for: ...&#10;-----BEGIN CERTIFICATE-----&#10;..." spellcheck="false" autocomplete="off"></textarea>
+  <span class="rk-help">copied from the key server's page after Add an Unraid server; it holds this server's private key</span></dd></dl>
+<dl><dt>&nbsp;</dt><dd><div class="rk-buttons"><input type="button" id="rk-install-bundle" value="Install">
+  <input type="button" id="rk-paste-back" value="Back" style="display:none"></div></dd></dl>
+</div>
+</div>
+<div id="rk-pair-box" style="display:none">
+<dl id="rk-pair-code-row"><dt>1. This server's code:</dt><dd><div class="rk-stack">
+  <span class="rk-row"><span id="rk-pair-showcode" class="rk-code"></span><input type="button" class="rk-copy" data-copy="rk-pair-showcode" value="Copy"></span>
+  <span class="rk-note">On the key server: Add an Unraid server, and enter this code there. Or run:</span>
+  <span class="rk-row"><code id="rk-pair-cmd"></code><input type="button" class="rk-copy" data-copy="rk-pair-cmd" value="Copy"></span></div></dd></dl>
+<dl id="rk-confirm-row"><dt>2. Code shown by the key server:</dt><dd><span class="rk-row">
+  <input type="text" id="rk-confirm-code" placeholder="ABCD-EFGH-JKLM-NPQR" style="width:16em" autocomplete="off">
+  <input type="button" id="rk-confirm" value="Finish pairing"></span></dd></dl>
+<dl><dt>Pairing:</dt><dd><span id="rk-pair-msg"></span></dd></dl>
+<dl><dt>&nbsp;</dt><dd><div class="rk-buttons"><input type="button" id="rk-pair-cancel" value="Cancel"><input type="button" id="rk-pair-again" value="OK"></div></dd></dl>
+</div>
+
+<form id="rk-form" onsubmit="return false">
+<div class="rk-section">At boot</div>
+<div class="rk-intro">How long to keep trying, and what to do when the passphrase arrives.</div>
+<dl><dt>Timeout per attempt:</dt><dd><span class="rk-row"><input type="number" name="ATTEMPT_TIMEOUT" min="1" max="30"> seconds</span></dd></dl>
+<dl><dt>Keep retrying for:</dt><dd><span class="rk-row"><input type="number" name="RETRY_FOR" min="0" max="3600"> seconds, every
+  <input type="number" name="RETRY_INTERVAL" min="1" max="300"> seconds</span>
+  <span class="rk-help">boot never waits for this: it runs in the background</span></dd></dl>
+<dl><dt>Late start:</dt><dd><select name="LATE_START">
+  <option value="yes">Yes: start the array if the passphrase arrives after Unraid's autostart</option>
+  <option value="no">No: leave the array stopped</option></select>
+  <span class="rk-help">only with Unraid's autostart on, no missing disks and no pending change on the Main page</span></dd></dl>
+<dl><dt>Check the array first:</dt><dd><select name="CHECK_FIRST">
+  <option value="no">No: fetch at once, so Unraid's own autostart can use the keyfile</option>
+  <option value="yes">Yes: wait for Unraid to read the disks, and fetch only if the array can start</option></select>
+  <span class="rk-help">Yes: no passphrase is requested with a disk missing, a pending change on the Main page or an invalid configuration; the array then starts about a minute later, through Late start (needs Late start: Yes). Either way nothing is fetched at boot with autostart off or in safe mode</span></dd></dl>
+<dl><dt>Delete the keyfile:</dt><dd><span class="rk-row">the moment the array has started, or
+  <input type="number" name="KEYFILE_MINUTES" min="1" max="60"> minutes after it arrived</span>
+  <span class="rk-help">the minutes apply if the array does not start (1 to 60)</span></dd></dl>
+<div class="rk-section">Notifications</div>
+<div class="rk-intro">Sent through Unraid's notifications. Browser: the popup and the list under the bell. Email and agents (Discord, Pushover, Telegram and others) as set up under <a href="/Settings/Notifications">Settings &rarr; Notifications</a>. None ticked: not sent.</div>
+<dl><dt>Failures:</dt><dd><input type="hidden" name="NOTIFY_FAIL"><span class="rk-row"><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_FAIL" value="browser"> Browser</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_FAIL" value="email"> Email</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_FAIL" value="agents"> Agents</label></span>
+  <span class="rk-help">no passphrase, wrong passphrase, array not started, certificate expired (importance: alert)<span class="rk-warn rk-chwarn" data-key="NOTIFY_FAIL"></span></span></dd></dl>
+<dl><dt>Certificate expiring:</dt><dd><input type="hidden" name="NOTIFY_WARN"><span class="rk-row"><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_WARN" value="browser"> Browser</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_WARN" value="email"> Email</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_WARN" value="agents"> Agents</label></span>
+  <span class="rk-help">not renewed yet: 14 and 7 days before it expires, then daily from 3 (importance: warning)<span class="rk-warn rk-chwarn" data-key="NOTIFY_WARN"></span></span></dd></dl>
+<dl><dt>Successes:</dt><dd><input type="hidden" name="NOTIFY_OK"><span class="rk-row"><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_OK" value="browser"> Browser</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_OK" value="email"> Email</label><label><input type="checkbox" class="rk-ch" data-key="NOTIFY_OK" value="agents"> Agents</label></span>
+  <span class="rk-help">array unlocked, certificate renewed (importance: normal)<span class="rk-warn rk-chwarn" data-key="NOTIFY_OK"></span></span></dd></dl>
+<dl><dt>&nbsp;</dt><dd><div class="rk-buttons"><input type="button" id="rk-save" value="Apply"><span id="rk-saved" class="rk-note"></span></div></dd></dl>
+</form>
+
+<div class="rk-section rk-head"><span class="rk-grow">Recent log</span><input type="button" id="rk-clear-log" value="Clear log"></div>
+<pre id="rk-log">-</pre>
+</div>
+
+<script>
+(function() {
+  var URL = '/plugins/remote-keyfile/include/exec.php', CSRF = <?= json_encode($rkCsrf) ?>;
+  var $f = $('#rk-form'), timer = null, filled = false, lastPairState = '', showForm = false, addrDirty = false, savedAddr = '', paired = false;
+  function curHelp() { return paired ? 'if the key server moved: its new name or IP must be in its certificate' : 'as shown on the key server\'s page'; }
+  function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+  function fmtDate(t) { return new Date(t * 1000).toLocaleDateString(undefined, {year: 'numeric', month: 'long', day: 'numeric'}); }
+  function fromNow(t) {   // "in 9 years, 11 months", "in 20 days", "expired"
+    var days = Math.floor((t * 1000 - Date.now()) / 86400000);
+    if (days < 0) return 'expired';
+    var y = Math.floor(days / 365), m = Math.floor((days % 365) / 30.44), pl = function(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); };
+    return 'in ' + (y ? pl(y, 'year') + (m ? ', ' + pl(m, 'month') : '') : m ? pl(m, 'month') : pl(days, 'day'));
+  }
+  function fill(c) { $.each(c, function(k, v) { $f.find('[name=' + k + ']').val(v); }); }
+
+  $('#rk-ks-mode').on('change', function() { var p = $(this).val() === 'paste'; $('#rk-ks-paste').toggle(p); $('#rk-ks-pair').toggle(!p); });
+
+  var channels = {};
+  function syncBoxes() {   // hidden NOTIFY_* value -> its checkboxes, plus a note for a channel that isn't set up
+    $('.rk-ch').each(function() {
+      var v = ',' + $f.find('[name=' + $(this).data('key') + ']').val() + ',';
+      $(this).prop('checked', v.indexOf(',' + this.value + ',') >= 0);
+    });
+    showMissing();
+  }
+  function showMissing() {
+    $('.rk-chwarn').each(function() {
+      var key = $(this).data('key'), miss = [];
+      $('.rk-ch[data-key=' + key + ']:checked').each(function() { if (channels[this.value] === false) miss.push(this.value); });
+      $(this).text(miss.length ? ' \u2014 ' + miss.join(' and ') + ' not set up in Settings \u2192 Notifications: nothing goes there' : '');
+    });
+  }
+  $f.on('change', '.rk-ch', function() {   // checkboxes -> the hidden value that is saved
+    var key = $(this).data('key');
+    $f.find('[name=' + key + ']').val($('.rk-ch[data-key=' + key + ']:checked').map(function() { return this.value; }).get().join(',')).trigger('change');
+    showMissing();
+  });
+  function render(d, fillForm) {
+    if (d.channels) channels = d.channels;
+    var a = d.array, p = d.pair || {}, active = p.state && p.state !== 'none';
+    if (fillForm) fill(d.config);
+    syncBoxes();
+    var host = d.config.SERVER_HOST, cl = d.client || {};
+    $('#rk-server').html(!host ? '<span class="rk-warn">not set</span> <span class="rk-note">enter it under Key server below</span>'
+      : '<span class="' + (d.paired ? 'rk-ok' : '') + '">' + esc(host) + '</span> <span class="rk-note">API port</span> ' + esc(d.config.SERVER_PORT) +
+        (d.paired ? '' : ' &nbsp;<span class="rk-warn">not paired</span> <span class="rk-note">pair below</span>'));
+    if (d.config.ENABLED === 'no') $('#rk-server').prepend('<span class="rk-warn">disabled</span> &middot; ');
+    $('.rk-if-paired').toggle(!!d.paired);
+    $('#rk-client-name').text(cl.name || '-');
+    var dl = cl.expires ? (cl.expires * 1000 - Date.now()) / 86400000 : 0;
+    $('#rk-client-exp').html(!cl.expires ? '-' :
+      '<span class="' + (dl <= 0 ? 'rk-bad' : dl <= (cl.window || 30) ? 'rk-warn' : '') + '">' + esc(fmtDate(cl.expires)) + '</span> <span class="rk-note">(' +
+      esc(fromNow(cl.expires)) + (dl <= 0 ? ': pair again' : '; renews itself in its last ' + (cl.window || 30) + ' days') + ')</span>');
+    paired = !!d.paired;
+    if (!$('#rk-cur-help').hasClass('rk-bad')) $('#rk-cur-help').text(curHelp());
+    var cls = a.mdState === 'STARTED' ? 'rk-ok' : a.fsState === 'Stopped' ? 'rk-warn' : '';
+    $('#rk-array').html('<span class="' + cls + '">' + esc(a.fsState || 'unknown') + '</span>' +
+      (a.startArray ? ' &middot; Unraid autostart ' + esc(a.startArray === 'yes' ? 'on' : 'off') : ''));
+    $('#rk-keyfile').html((d.keyfile ? '<span class="rk-warn">present</span>' : 'none') +
+      (d.worker ? ' &middot; <span class="rk-ok">worker running</span>' : ''));
+    var on = d.config.ENABLED !== 'no';
+    if (!$('#rk-enabled').is(':focus')) $('#rk-enabled').val(on ? 'yes' : 'no');
+    $('#remote-keyfile').toggleClass('rk-off', !on);
+    $('#rk-test, #rk-verify').prop('disabled', !on || !d.paired);
+    $('#rk-fetch').prop('disabled', !on || !d.paired || d.worker || a.mdState !== 'STOPPED' || a.fsState !== 'Stopped');
+
+    if (!d.paired) showForm = false;
+    if (p.state === 'done') showForm = false;
+    // paired: only Re-pair (or the full form on request); not paired: the form; pairing: its progress
+    $('#rk-pair-form').toggle(!active && (!d.paired || showForm));
+    $('#rk-repair-row').toggle(!active && d.paired && !showForm);
+    $('#rk-mode-row').toggle(!d.paired); $('#rk-paste-back').toggle(!!d.paired);   // paired: Re-pair chose the method
+    // current address: refill unless the user is editing it
+    if (!$('#rk-cur-host').is(':focus') && !$('#rk-cur-port').is(':focus') && !addrDirty) {
+      $('#rk-cur-host').val(d.config.SERVER_HOST); $('#rk-cur-port').val(d.config.SERVER_PORT || '8443');
+    }
+    savedAddr = d.config.SERVER_HOST + ':' + d.config.SERVER_PORT;
+    if ($('#rk-check-server').val() !== 'Testing...') $('#rk-check-server').prop('disabled', !$('#rk-cur-host').val().trim());
+    $('#rk-pair-box').toggle(!!active);
+    if (active) {
+      $('#rk-pair-code-row').toggle(!!p.code && p.state === 'waiting');
+      $('#rk-confirm-row').toggle(p.state === 'received');
+      $('#rk-pair-showcode').text(p.code || '');
+      $('#rk-pair-cmd').text('docker exec -it <container> keyserver add ' + (p.host || '') + ' --code ' + (p.code || ''));
+      var c = p.state === 'done' ? 'rk-ok' : p.state === 'failed' ? 'rk-bad' : 'rk-warn';
+      $('#rk-pair-msg').html('<span class="' + c + '">' + esc(p.state) + '</span> &middot; ' + esc(p.message));
+      if (p.state === 'failed') connectMsg('err', 'Pairing failed', p.message);
+      else if (p.state !== lastPairState) connectMsg(null);   // a new pairing: clear old results
+      lastPairState = p.state;
+      $('#rk-pair-cancel').toggle(p.state === 'waiting' || p.state === 'received');
+      $('#rk-pair-again').toggle(p.state === 'done' || p.state === 'failed');
+      if (p.state === 'done' && !filled) { filled = true; fill(d.config); syncBoxes(); }
+    }
+
+    $('#rk-log').text(d.log.length ? d.log.slice().reverse().join('\n') : '(empty)');
+    $('#rk-clear-log').prop('disabled', !d.log.length);
+    clearTimeout(timer);
+    if (d.worker || p.state === 'waiting') timer = setTimeout(refresh, 3000);
+  }
+
+  function refresh() { $.getJSON(URL, {action: 'status'}, function(d) { render(d, false); }); }
+  function load() {   // a finished or failed pairing from before isn't shown again: clear it first
+    $.getJSON(URL, {action: 'status'}, function(d) {
+      var st = (d.pair || {}).state;
+      if (st === 'done' || st === 'failed') post('pair-cancel', {}, function(d2) { render(d2, true); });
+      else render(d, true);
+    });
+  }
+
+  function post(action, data, done, onError) {
+    return $.ajax({url: URL, type: 'POST', dataType: 'json',
+      data: $.extend({action: action, csrf_token: CSRF}, data || {})})
+      .done(done)
+      .fail(function(x) { var e = (x.responseJSON && x.responseJSON.error) || x.statusText || 'request failed';
+        if (onError) return onError(e);
+        $('#rk-output').show().text('Error: ' + e); $('#rk-saved').text(''); });
+  }
+
+  // one message box at the top of the Connect section for everything pairing/bundle related
+  var ICON = {err: 'fa-exclamation-circle', ok: 'fa-check-circle', warn: 'fa-info-circle'};
+  function connectMsg(kind, title, text) {
+    var $m = $('#rk-connect-msg');
+    if (!kind) return $m.hide();
+    $m.attr('class', 'rk-msg ' + kind).html('<i class="fa ' + ICON[kind] + '"></i><div><b>' + esc(title) + '</b>' +
+      (text ? '<pre>' + esc(text) + '</pre>' : '') + '</div>').show();
+  }
+  function connectErr(e) { connectMsg('err', 'Not done', e); }
+  function serverMsg(kind, title, text) {   // same look, in the Key server section
+    var $m = $('#rk-server-msg');
+    if (!kind) return $m.hide();
+    $m.attr('class', 'rk-msg ' + kind).html('<i class="fa ' + ICON[kind] + '"></i><div><b>' + esc(title) + '</b>' +
+      (text ? '<pre>' + esc(text) + '</pre>' : '') + '</div>').show();
+  }
+
+  $('#rk-save').on('click', function() {
+    var data = {};
+    $.each($f.serializeArray(), function(_, o) { data[o.name] = o.value; });
+    var $b = $(this).prop('disabled', true);
+    $('#rk-saved').text('Saving...');
+    post('save', data, function(d) { render(d, true); $('#rk-saved').text('Saved.'); })
+      .always(function() { $b.prop('disabled', false); });
+  });
+
+  function runAction(action, label, extra) {
+    var $o = $('#rk-output').show().text(label + '...');
+    $('#rk-test, #rk-verify, #rk-fetch').prop('disabled', true);
+    post(action, extra || {}, function(d) {
+      $o.html('<span class="' + (d.ok ? 'rk-ok' : 'rk-bad') + '">' + (d.ok ? 'OK' : 'FAILED') + '</span>\n' + esc(d.output));
+      render(d, false);
+    }).fail(refresh);
+  }
+  $('#rk-test').on('click', function() { runAction('test', 'Testing'); });
+  $('#rk-verify').on('click', function() {
+    var text = 'The passphrase is fetched from the key server now, even with the array running, checked against an ' +
+      'encrypted disk (cryptsetup --test-passphrase, read-only) and deleted right away. Normally it is only fetched while ' +
+      'the array is locked.';
+    function go() { runAction('verify', 'Verifying'); }
+    if (window.swal) swal({title: 'Verify the passphrase?', text: text, type: 'info', showCancelButton: true,
+      confirmButtonText: 'Verify', cancelButtonText: 'Cancel'}, function(yes) { if (yes) go(); });
+    else if (window.confirm('Verify the passphrase?\n\n' + text)) go();
+  });
+  $('#rk-enabled').on('change', function() {
+    var $s = $(this).prop('disabled', true), v = $s.val();
+    $('#rk-enabled-note').text('Saving...');
+    post('save', {ENABLED: v}, function(d) { render(d, false); $('#rk-enabled-note').text(v === 'yes' ? 'Enabled.' : 'Disabled.'); },
+      function(e) { $('#rk-enabled-note').text('Not saved: ' + e); refresh(); })
+      .always(function() { $s.prop('disabled', false); setTimeout(function() { $('#rk-enabled-note').text(''); }, 3000); });
+  });
+  $('#rk-renew').on('click', function() {
+    var $b = $(this).prop('disabled', true).val('Renewing...');
+    post('renew', {}, function(d) {
+      connectMsg(d.ok ? 'ok' : 'err', d.ok ? 'Certificate renewed' : 'Not renewed', d.output);
+      render(d, false);
+    }, connectErr).always(function() { $b.prop('disabled', false).val('Renew certificate'); });
+  });
+  $('#rk-repair').on('click', function() { $('#rk-repair-choice').toggle(); });
+  $('#rk-repair-gen').on('click', function() {   // the key server above, straight into the pairing flow
+    $('#rk-repair-choice').hide();
+    $('#rk-ks-mode').val('pair').trigger('change');
+    $('#rk-gen').trigger('click');
+  });
+  $('#rk-repair-paste').on('click', function() {
+    $('#rk-repair-choice').hide(); connectMsg(null);
+    $('#rk-ks-mode').val('paste').trigger('change'); showForm = true; refresh();
+  });
+  $('#rk-paste-back').on('click', function() { $('#rk-ks-mode').val('pair').trigger('change'); showForm = false; refresh(); });
+  function validPort(p) { return /^\d{1,5}$/.test(p) && +p >= 1 && +p <= 65535; }
+  $('#rk-cur-host, #rk-cur-port').on('input', function() {
+    var h = $('#rk-cur-host').val().trim(), p = $('#rk-cur-port').val().trim(), okP = validPort(p);
+    addrDirty = h + ':' + p !== savedAddr;
+    $('#rk-cur-help').text(!okP ? 'the API port must be 1 to 65535' : curHelp()).toggleClass('rk-bad', !okP);
+    $('#rk-set-server').prop('disabled', !addrDirty || !okP);
+    $('#rk-check-server').prop('disabled', !h || !okP);
+  });
+  $('#rk-check-server').on('click', function() {   // the address as typed, saved or not
+    var $b = $(this).prop('disabled', true).val('Testing...');
+    serverMsg(null);
+    post('check-server', {SERVER_HOST: $('#rk-cur-host').val().trim(), SERVER_PORT: $('#rk-cur-port').val().trim()}, function(d) {
+      serverMsg(d.ok ? 'ok' : 'err', d.ok ? 'Connected' : 'Can\'t connect', d.output);
+    }, function(e) { serverMsg('err', 'Can\'t connect', e); })
+      .always(function() { $b.val('Test connection').prop('disabled', !$('#rk-cur-host').val().trim()); });
+  });
+  $('#rk-unpair').on('click', function() {
+    var host = $('#rk-cur-host').val();
+    function go() {
+      post('unpair', {}, function(d) {
+        connectMsg(d.ok ? 'ok' : 'err', d.ok ? 'Pairing deleted' : 'Pairing not deleted', d.output);
+        addrDirty = false; render(d, true);
+      }, connectErr);
+    }
+    var text = 'This server\'s certificate and private key for key server ' + host + ' are deleted, and the array will ' +
+      'need its passphrase typed at boot until you pair again. The address is kept. Remove this server on the key server too.';
+    if (window.swal) swal({title: 'Delete pairing?', text: text, type: 'warning', showCancelButton: true,
+      confirmButtonText: 'Delete', cancelButtonText: 'Cancel'}, function(yes) { if (yes) go(); });
+    else if (window.confirm('Delete pairing?\n\n' + text)) go();
+  });
+  $('#rk-set-server').on('click', function() {
+    var $b = $(this).prop('disabled', true);
+    post('set-server', {SERVER_HOST: $('#rk-cur-host').val().trim(), SERVER_PORT: $('#rk-cur-port').val().trim()}, function(d) {
+      serverMsg(d.ok ? 'ok' : 'err', d.ok ? 'Key server address saved' : 'Address not changed', d.ok ? '' : d.output);
+      if (d.ok) addrDirty = false;
+      render(d, false);
+      $b.prop('disabled', !addrDirty);
+    }, function(e) { serverMsg('err', 'Address not changed', e); $b.prop('disabled', false); });
+  });
+  $('#rk-fetch').on('click', function() { runAction('fetch', 'Starting'); });
+
+  $('#rk-confirm').on('click', function() {
+    var $b = $(this).prop('disabled', true);
+    if (!$('#rk-confirm-code').val().trim()) { connectMsg('err', 'Enter the code the key server shows'); return; }
+    post('pair-confirm', {CODE: $('#rk-confirm-code').val().trim()}, function(d) {
+      if (d.ok) connectMsg(null); else connectMsg('err', 'Not paired', d.output);
+      if (d.ok) $('#rk-confirm-code').val('');
+      render(d, false);
+    }, connectErr).always(function() { $b.prop('disabled', false); });
+  });
+  // copy a code or command; navigator.clipboard needs https, so fall back to a selection copy on plain http
+  $(document).on('click', '#remote-keyfile .rk-copy', function() {
+    var $b = $(this), t = $('#' + $b.data('copy')).text().trim();
+    function ok() { $b.val('Copied'); setTimeout(function() { $b.val('Copy'); }, 1500); }
+    function fallback() { var $t = $('<textarea>').val(t).css({position: 'fixed', top: '-1000px'}).appendTo('body');
+      $t[0].select(); try { document.execCommand('copy'); ok(); } catch (e) { $b.val('Select it'); } $t.remove(); }
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(ok, fallback); else fallback();
+  });
+  $('#rk-gen').on('click', function() {
+    var host = $('#rk-cur-host').val().trim(), port = $('#rk-cur-port').val().trim();
+    if (!host || !validPort(port)) {
+      connectMsg('err', host ? 'Check the API port' : 'Enter the key server first', 'Its host name or IP address and API port, under Key server above.');
+      $('#rk-cur-host').focus(); return;
+    }
+    connectMsg(null);
+    var $b = $(this).prop('disabled', true); filled = false;
+    post('pair', {PAIR_HOST: host, PAIR_PORT: port}, function(d) {
+      if (!d.ok) connectMsg('err', 'Could not start pairing', d.output);
+      render(d, false);
+    }, connectErr).always(function() { $b.prop('disabled', false); });
+  });
+  $('#rk-install-bundle').on('click', function() {
+    var $b = $(this).prop('disabled', true);
+    post('install-bundle', {BUNDLE: $('#rk-bundle').val()}, function(d) {
+      connectMsg(d.ok ? 'ok' : 'err', d.ok ? 'Bundle installed' : 'Bundle not installed', d.output);
+      if (d.ok) $('#rk-bundle').val('');
+      render(d, true);
+    }, connectErr).always(function() { $b.prop('disabled', false); });
+  });
+  $('#rk-pair-cancel, #rk-pair-again').on('click', function() { connectMsg(null); post('pair-cancel', {}, function(d) { render(d, false); }); });
+  $('#rk-clear-log').on('click', function() {
+    var $b = $(this).prop('disabled', true);
+    post('clear-log', {}, function(d) { render(d, false); }).fail(function() { $b.prop('disabled', false); });
+  });
+
+  load();
+})();
+</script>

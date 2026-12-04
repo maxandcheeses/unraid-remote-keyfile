@@ -1,0 +1,17 @@
+# Remote Keyfile key server with Docker Compose. Run it on a different machine from the Unraid servers it
+# unlocks: their arrays (and so their Docker) are still locked at boot.
+services:
+  keyserver:
+    image: ghcr.io/maxandcheeses/remote-keyfile-keyserver:latest
+    # build: .          # or build it from this folder
+    container_name: remote-keyfile-keyserver
+    restart: unless-stopped
+    ports:
+      - "8443:8443"   # key service (mutual TLS) - the Unraid servers need this
+      - "8444:8444"   # web UI - you need this
+    environment:
+      SERVER_NAMES: "keyserver.lan,192.168.1.50"   # what the Unraid servers use to reach this server
+      # ALLOWED_IPS: "192.168.1.0/24"
+      # CA_YEARS: "20"   # lifetime of the CA made at first start (2 to 50); later ones: Settings in the web UI
+    volumes:
+      - ./data:/data

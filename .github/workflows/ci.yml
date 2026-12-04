@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck build.sh .github/scripts/check-version.sh tests/smoke/run.sh source/remote-keyfile/usr/local/emhttp/plugins/remote-keyfile/scripts/remote-keyfile
+      - name: PHP syntax
+        run: |
+          command -v php >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y php-cli >/dev/null; }
+          php -l source/remote-keyfile/usr/local/emhttp/plugins/remote-keyfile/include/exec.php
+      - name: Python (key server)
+        run: |
+          python3 -m py_compile keyserver/keyserver.py
+          pip install -q pyflakes && python3 -m pyflakes keyserver/keyserver.py
+      - name: Community Applications files are well-formed XML
+        run: for f in ca_profile.xml plugins/*.xml templates/*.xml icon.svg; do python3 -c "import sys, xml.dom.minidom; xml.dom.minidom.parse(sys.argv[1])" "$f"; done
+      - name: Versions agree
+        run: .github/scripts/check-version.sh
+      - name: Build (also checks the .plg is well-formed XML)
+        run: ./build.sh
+
+  smoke:
+    # The plugin script against the real key server image, in two containers (tests/smoke/run.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke test
+        run: tests/smoke/run.sh

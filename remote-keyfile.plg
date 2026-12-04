@@ -1,0 +1,93 @@
+<?xml version="1.0" standalone="yes"?>
+
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "remote-keyfile">
+<!ENTITY author    "Maxwell Luong">
+<!ENTITY version   "2026.12.04">
+<!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
+<!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
+<!ENTITY pkgURL    "https://github.com/maxandcheeses/unraid-remote-keyfile/releases/download/v&version;/&name;-&version;-noarch.txz">
+<!ENTITY pkgMD5    "ef707d4c495255b444e1176d3260481f">
+]>
+
+<PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" launch="Settings/RemoteKeyfile" icon="key" min="6.12.0">
+
+  <CHANGES>
+###&version;
+- Initial release. At boot, gets this server's array passphrase from a
+  Remote Keyfile key server (a Docker image from the same repository,
+  run on another machine) over mutual TLS 1.3, so an encrypted array
+  starts without anyone typing it.
+- Boot never waits: the work runs in the background, retrying for a set
+  time while the key server is not up yet.
+- The passphrase is requested only while the array is locked, checked
+  against an encrypted disk before it is used, and deleted the moment
+  the array has started (or after a set number of minutes).
+- If it arrives after Unraid's autostart, the array is started then, only
+  when autostart is on and nothing needs a decision on the Main page.
+  Optionally checks that the array can start before asking at all.
+- The key server keeps the passphrase only encrypted to this server's
+  own key: it can't read it, and its data alone gives nothing away.
+- Pairing with two one-time codes, one from each side, or by pasting a
+  client bundle.
+- Certificates renew themselves (daily check, in their last days), with
+  notifications before one would expire. The key server's CA rolls over
+  on its own before it expires. Neither needs re-pairing.
+- Settings, User Utilities, Remote Keyfile: status, Test, Fetch, Test
+  connection, Renew certificate, pairing, boot settings and the log.
+- Notifications through Unraid, with the channels (browser, email,
+  agents) chosen separately for failures, certificate expiry warnings
+  and successes.
+- Verify passphrase: checks the key server's passphrase against an
+  encrypted disk on demand, also with the array running, and deletes
+  it again at once.
+  </CHANGES>
+
+  <!-- The package is kept on the flash drive, so the boot install needs no network. -->
+  <FILE Name="/boot/config/plugins/&name;/&name;-&version;-noarch.txz" Min="6.12.0">
+    <URL>&pkgURL;</URL>
+    <MD5>&pkgMD5;</MD5>
+  </FILE>
+
+  <FILE Run="/bin/bash">
+    <INLINE>
+set -e
+# Remove older package versions left on the flash drive.
+find /boot/config/plugins/&name; -maxdepth 1 -name '&name;-*-noarch.txz' ! -name '&name;-&version;-noarch.txz' -delete
+
+upgradepkg --install-new --reinstall /boot/config/plugins/&name;/&name;-&version;-noarch.txz
+ln -sf /usr/local/emhttp/plugins/&name;/scripts/&name; /usr/local/sbin/&name;
+
+# Daily certificate renewal (renews in the last days before expiry, warns otherwise). A random time per server,
+# kept across upgrades, so many servers don't all ask the key server at once.
+cron=/boot/config/plugins/&name;/&name;.cron
+if ! grep -q 'auto-renew' "$cron" 2>/dev/null; then
+  printf '# Remote Keyfile: daily certificate renewal\n%d %d * * * /usr/local/emhttp/plugins/&name;/scripts/&name; auto-renew >/dev/null 2>&amp;1\n' \
+    $((RANDOM % 60)) $((RANDOM % 24)) > "$cron"
+fi
+# update_cron only reads plugins already registered in /var/log/plugins, which happens after this script.
+nohup sh -c 'sleep 10; /usr/local/sbin/update_cron' >/dev/null 2>&amp;1 &amp;
+
+# At boot, plugins are installed before the go script starts emhttp. Start the worker then, detached
+# with all output closed, so this install (and so the boot) never waits for the keyfile server.
+if ! pgrep -x emhttpd >/dev/null; then
+  /usr/local/emhttp/plugins/&name;/scripts/&name; boot
+  echo "&name;: keyfile download started in the background"
+fi
+echo "&name; &version; installed - configure it in Settings, User Utilities, Remote Keyfile"
+    </INLINE>
+  </FILE>
+
+  <FILE Run="/bin/bash" Method="remove">
+    <INLINE>
+pkill -f '/usr/local/emhttp/plugins/&name;/scripts/&name; worker' || true
+removepkg &name;-&version;-noarch || true
+rm -f /usr/local/sbin/&name; /boot/config/plugins/&name;/*.txz /boot/config/plugins/&name;/&name;.cron
+/usr/local/sbin/update_cron || true
+# The settings are kept so a reinstall picks them up; delete them with:
+#   rm -rf /boot/config/plugins/&name;
+echo "&name; removed (settings kept in /boot/config/plugins/&name;/&name;.cfg)"
+    </INLINE>
+  </FILE>
+
+</PLUGIN>

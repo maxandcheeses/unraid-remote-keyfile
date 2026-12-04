@@ -1,0 +1,726 @@
+#!/bin/bash
+# remote-keyfile - unlock the encrypted array at boot with this server's passphrase from a Remote Keyfile key
+# server (protocol: PROTOCOL.md). The plugin starts "boot" in the background: boot never waits for it.
+#
+#   remote-keyfile boot     the boot worker (started by the plugin): fetch, unlock, delete the keyfile the
+#                           moment the array has started
+#   remote-keyfile fetch    the same now, in the background, while the array is stopped
+#   remote-keyfile test     check the key server (mTLS, passphrase ready, nothing sent); array stopped: also fetch
+#                           and check the passphrase against an encrypted disk. Keeps nothing
+#   remote-keyfile verify   fetch the passphrase now, also with the array running, check it opens an encrypted
+#                           disk (cryptsetup --test-passphrase) and delete it at once. Only when asked
+#   remote-keyfile status   key server, client certificate, array state
+#   remote-keyfile pair SERVER [--port N]   pair with a key server (host name or IP; API port 8443 unless
+#                           given): shows this server's code, to enter under the key server's Add an Unraid server
+#   remote-keyfile pair-confirm CODE   then enter the code the key server shows; both codes are needed
+#   remote-keyfile re-pair  pair again with the key server already set (new certificate)
+#   remote-keyfile set-server HOST [PORT]   set the key server's address (saved as given; HOST may be "")
+#   remote-keyfile check-server [HOST [PORT]]   can this server reach the key server? (nothing secret sent)
+#   remote-keyfile renew    renew this server's certificate now: when due (its last days) or allowed on the key server
+#   remote-keyfile auto-renew   the daily job: renews when due, warns before it expires (quiet otherwise)
+#   remote-keyfile unpair   delete this server's pairing (certificate and key; the address is kept); asks nothing
+#   remote-keyfile pair-status | pair-cancel
+#   remote-keyfile install-bundle FILE   install a client bundle copied from the key server
+#
+# Settings: /boot/config/plugins/remote-keyfile/remote-keyfile.cfg (Settings -> User Utilities -> Remote Keyfile)
+set -uo pipefail
+
+PLUGIN=remote-keyfile
+SELF=$(readlink -f "$0")
+LOCK=/var/run/$PLUGIN.lock
+LOG_FILE=${REMOTE_KEYFILE_LOG:-/var/log/$PLUGIN.log}   # shown on the Settings page; entries also go to syslog
+LOG_MAX_LINES=1000
+# Overridable for tests only.
+PLUGIN_DIR=${REMOTE_KEYFILE_DIR:-/boot/config/plugins/$PLUGIN}
+CONF=${REMOTE_KEYFILE_CONF:-$PLUGIN_DIR/$PLUGIN.cfg}
+KEYFILE=${REMOTE_KEYFILE_PATH:-/root/keyfile}          # Unraid's luksKeyfile
+VAR_INI=${REMOTE_KEYFILE_VAR_INI:-/var/local/emhttp/var.ini}
+DISK_CFG=${REMOTE_KEYFILE_DISK_CFG:-/boot/config/disk.cfg}   # Unraid's Disk Settings (autostart), readable before emhttp
+CMDLINE=${REMOTE_KEYFILE_CMDLINE:-/proc/cmdline}
+EMCMD=${REMOTE_KEYFILE_EMCMD:-/usr/local/sbin/emcmd}
+EMHTTP_WAIT=${REMOTE_KEYFILE_EMHTTP_WAIT:-300}          # how long to wait for emhttp to come up
+AUTOSTART_GRACE=${REMOTE_KEYFILE_GRACE:-60}             # time given to Unraid's own autostart before starting late
+CLIENT_PEM=$PLUGIN_DIR/client.pem                       # this server's certificate + private key
+WINDOW_FILE=$PLUGIN_DIR/renew_window                    # days before expiry it renews in, as the key server last said
+CA_PEM=$PLUGIN_DIR/ca.pem                               # the key server's CA
+PAIR_DIR=${REMOTE_KEYFILE_PAIR_DIR:-/tmp/$PLUGIN-pair}
+PBKDF2_ITER=600000                                      # protocol constant (PROTOCOL.md)
+CODE_ALPHABET=ABCDEFGHJKLMNPQRSTUVWXYZ23456789
+
+KEYS="ENABLED SERVER_HOST SERVER_PORT ATTEMPT_TIMEOUT RETRY_FOR RETRY_INTERVAL LATE_START NOTIFY_FAIL NOTIFY_WARN NOTIFY_OK KEYFILE_MINUTES CHECK_FIRST"
+ENABLED=yes SERVER_HOST="" SERVER_PORT=8443 ATTEMPT_TIMEOUT=3 RETRY_FOR=300 RETRY_INTERVAL=5 LATE_START=yes
+# Channels per kind of notification: any of browser,email,agents (empty: none). Sent through Unraid's notify,
+# which delivers to them (email and agents as set up under Settings -> Notifications).
+NOTIFY_FAIL=browser,email,agents   # failures (importance alert): no passphrase, wrong passphrase, array not started, certificate expired
+NOTIFY_WARN=browser,email          # certificate expiring and not renewed (warning)
+NOTIFY_OK=""                       # successes (normal): array unlocked, certificate renewed
+CHECK_FIRST=no      # boot: wait for Unraid to read the array, check it can start, then fetch (needs late start)
+KEYFILE_MINUTES=5   # the keyfile is deleted if the array has not started this many minutes after it arrived
+
+start_wait() {  # seconds; REMOTE_KEYFILE_START_WAIT overrides (testing)
+  local m=$KEYFILE_MINUTES
+  [[ $m =~ ^[0-9]{1,2}$ ]] && [ "$m" -ge 1 ] && [ "$m" -le 60 ] || m=5
+  echo "${REMOTE_KEYFILE_START_WAIT:-$((m * 60))}"
+}
+
+logq() {  # syslog + the plugin's own log file, no stdout
+  logger -t "$PLUGIN" -- "$*" 2>/dev/null || true
+  { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+    if [ "$(wc -l < "$LOG_FILE")" -gt "$LOG_MAX_LINES" ]; then
+      tail -n "$LOG_MAX_LINES" "$LOG_FILE" > "$LOG_FILE.tmp" && mv -f "$LOG_FILE.tmp" "$LOG_FILE"
+    fi; } 2>/dev/null || true
+}
+log() { logq "$*"; echo "$*"; }
+
+notify() {  # fail|warn|ok subject description
+  local n=/usr/local/emhttp/webGui/scripts/notify level via mask=0
+  case $1 in fail) level=alert via=$NOTIFY_FAIL ;; warn) level=warning via=$NOTIFY_WARN ;; *) level=normal via=$NOTIFY_OK ;; esac
+  case ",$via," in *,browser,*) mask=$((mask | 1)) ;; esac
+  case ",$via," in *,email,*) mask=$((mask | 2)) ;; esac
+  case ",$via," in *,agents,*) mask=$((mask | 4)) ;; esac
+  [ $mask = 0 ] && return 0
+  # "-i 'importance channels'": Unraid's notify then uses these channels instead of its per-importance ones
+  if [ -x "$n" ]; then "$n" -e "Remote Keyfile" -s "$2" -d "$3" -i "$level $mask" -l "/Settings/RemoteKeyfile" >/dev/null 2>&1 || true; fi
+}
+
+read_conf() {
+  local line k v legacy="" new=""
+  [ -f "$CONF" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*([A-Z_]+)=(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    if [[ $v =~ ^\"(.*)\"$ ]] || [[ $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
+    case $k in NOTIFY) legacy=$v ;; NOTIFY_*) new=1 ;; esac
+    case " $KEYS " in *" $k "*) printf -v "$k" '%s' "$v" ;; esac
+  done < "$CONF"
+  if [ -z "$new" ]; then   # settings from before 2026.12.04: NOTIFY=none|errors|all
+    case $legacy in none) NOTIFY_FAIL="" NOTIFY_WARN="" ;; all) NOTIFY_OK=browser ;; esac
+  fi
+}
+
+write_conf() {
+  local k new
+  for k in $KEYS; do [[ ${!k} != *[$'"\n']* ]] || { echo "invalid character in $k"; return 1; }; done
+  mkdir -p "$(dirname "$CONF")"
+  new=$(umask 077; mktemp "$CONF.XXXXXX")
+  for k in $KEYS; do printf '%s="%s"\n' "$k" "${!k}"; done > "$new"
+  chmod 600 "$new"; mv -f "$new" "$CONF"
+}
+
+paired() { [ -s "$CLIENT_PEM" ] && [ -s "$CA_PEM" ]; }
+server_url() { echo "https://$SERVER_HOST:$SERVER_PORT"; }
+valid_host() {  # anything usable in a URL: not empty, no spaces, quotes, slashes or @ (no format check)
+  [ -n "$1" ] && [[ $1 != *[[:space:]\"\'/@\\]* ]]
+}
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+require_paired() {
+  paired || { log "ERROR not paired with a key server - pair in Settings -> Remote Keyfile, or: remote-keyfile pair SERVER"; exit 1; }
+  [ -n "$SERVER_HOST" ] || { log "ERROR no key server address set - enter it in Settings -> Remote Keyfile, Key server"; exit 1; }
+}
+
+# --- array state ---------------------------------------------------------------------------------------------
+var_get() { [ -f "$VAR_INI" ] && sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "$VAR_INI" | head -n1; return 0; }
+emhttp_up() { pgrep -x emhttpd >/dev/null 2>&1 && [ -n "$(var_get mdState)" ]; }
+# Started means every disk is unlocked and mounted (fsState). mdState says STARTED earlier, before the
+# encrypted disks are opened, so it is not enough on its own to delete the keyfile.
+array_started() { [ "$(var_get mdState)" = STARTED ] && [ "$(var_get fsState)" = Started ]; }
+array_stopped() { [ "$(var_get mdState)" = STOPPED ] && [ "$(var_get fsState)" = Stopped ]; }
+fs_not_stopped() { [ "$(var_get fsState)" != Stopped ]; }
+# The passphrase is only ever requested while the array is locked: at boot before emhttp is up, or while the
+# array is stopped. Once it is starting or started, nothing is sent to the key server.
+array_locked() { ! emhttp_up || [ "$(var_get fsState)" = Stopped ]; }
+emhttp_age() { local p; p=$(pgrep -xo emhttpd) && ps -o etimes= -p "$p" | tr -d ' '; }
+
+# Prints why a late start is refused; empty means it is safe. Mirrors what Unraid's own autostart needs:
+# autostart on, a valid registration/config, no missing disks, and no pending configuration change
+# (mdState is exactly STOPPED, not NEW_ARRAY, DISABLE_DISK, RECON_DISK, SWAP_DSBL, ERROR:...).
+late_start_refusal() {
+  [ "$(var_get startArray)" = yes ] || { echo "array autostart is off (Settings, Disk Settings)"; return; }
+  start_refusal
+}
+# Prints why the array can't be started now (empty: it can): needs emhttp up. Checked before a passphrase is
+# requested by Fetch and by a boot with "check the array first", and before a late start.
+start_refusal() {
+  local s
+  [ "$(var_get safeMode)" != yes ] || { echo "safe mode"; return; }
+  s=$(var_get configValid); [ "$s" = yes ] || { echo "configuration not valid ($s)"; return; }
+  s=$(var_get mdState); [ "$s" = STOPPED ] || { echo "array state is $s, which needs a decision on the Main page"; return; }
+  s=$(var_get fsState); [ "$s" = Stopped ] || { echo "array is $s"; return; }
+  s=$(var_get mdNumMissing); [ "${s:-0}" = 0 ] || { echo "$s disk(s) missing"; return; }
+}
+
+# --- fetch and check ------------------------------------------------------------------------------------------
+ca_fps() {  # [file] : SHA-256 fingerprints of the CA certificates in it, sorted, comma separated
+  local f=${1:-$CA_PEM} d; d=$(mktemp -d) || return 1
+  awk -v d="$d" '/-----BEGIN CERTIFICATE-----/{c++; out=d "/" c} out{print > out} /-----END /{out=""}' "$f" 2>/dev/null
+  for c in "$d"/*; do [ -f "$c" ] && openssl x509 -in "$c" -noout -fingerprint -sha256 2>/dev/null; done |
+    sed 's/.*=//; s/://g' | tr 'A-F' 'a-f' | sort | paste -sd, -
+  rm -rf "$d"
+}
+
+update_ca() {  # wanted-fingerprints : take the key server's CAs (rollover), only if they still verify it
+  local new=$CA_PEM.new n code
+  code=$(curl -s --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --cert "$CLIENT_PEM" --key "$CLIENT_PEM" -H "X-Remote-Keyfile-CA: $(ca_fps)" \
+    --connect-timeout "$ATTEMPT_TIMEOUT" -m "$((ATTEMPT_TIMEOUT * 2))" -o "$new" -w '%{http_code}' "$(server_url)/v1/ca")
+  [ "$code" = 200 ] || { rm -f "$new"; return 1; }   # try again at the next check
+  n=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$new")
+  if [ "$(ca_fps "$new")" != "$1" ] || [ "$n" -lt 1 ] || [ "$n" -gt 4 ] || grep -q 'PRIVATE KEY' "$new"; then
+    rm -f "$new"; logq "ERROR CA update: the key server's answer did not match what it announced - kept the current CA"; return 1
+  fi
+  # Must still verify the key server: connect with only the new CAs, and say we trust them (that is the acknowledgement).
+  code=$(curl -s --proto '=https' --tlsv1.3 --cacert "$new" --cert "$CLIENT_PEM" --key "$CLIENT_PEM" -H "X-Remote-Keyfile-CA: $1" \
+    --connect-timeout "$ATTEMPT_TIMEOUT" -m "$((ATTEMPT_TIMEOUT * 2))" -o /dev/null -w '%{http_code}' "$(server_url)/v1/check")
+  [ "$code" = 200 ] || { rm -f "$new"; logq "ERROR CA update: the key server can't be verified with its new CA list - kept the current CA"; return 1; }
+  chmod 600 "$new" && mv -f "$new" "$CA_PEM"
+  logq "CA update: now trusting the key server's $(grep -c -- '-----BEGIN CERTIFICATE-----' "$CA_PEM") CA certificate(s) (CA rollover)"
+}
+
+server_ca_known() {  # host port : is the key server's certificate from a CA we trust (name not checked)?
+  local crt; crt=$(openssl s_client -connect "$1:$2" -servername "$1" </dev/null 2>/dev/null | openssl x509 2>/dev/null) || return 1
+  openssl verify -CAfile "$CA_PEM" <(echo "$crt") >/dev/null 2>&1
+}
+
+cert_days_left() {  # whole days until this server's certificate expires (negative: expired)
+  local end; end=$(openssl x509 -in "$CLIENT_PEM" -noout -enddate 2>/dev/null | sed 's/^notAfter=//') || return 1
+  [ -n "$end" ] || return 1
+  echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+}
+cert_end() { openssl x509 -in "$CLIENT_PEM" -noout -enddate 2>/dev/null | sed 's/^notAfter=//'; }
+expired_msg() {  # prints the explanation if this server's certificate has expired
+  local d; d=$(cert_days_left) || return 1
+  [ "$d" -lt 0 ] || [ "$(date -d "$(cert_end)" +%s)" -le "$(date +%s)" ] || return 1
+  echo "this server's certificate expired on $(cert_end), so the key server refuses it - pair again (on the key server: New passphrase; here: Re-pair)"
+}
+
+curl_reason() {
+  case $1 in
+    6) echo "host name not found" ;; 7) echo "connection refused or no route" ;; 28) echo "timed out" ;;
+    35|56|58|60) echo "TLS failed (certificate refused or not trusted)" ;; *) echo "curl exit $1" ;;
+  esac
+}
+
+fetch_key() {  # outfile [any] : GET /v1/passphrase over mutual TLS and decrypt it with our key; prints the reason on
+  # failure. Only while the array is locked, unless "any" (Verify, asked for by the user).
+  local out=$1 dl=$1.dl code rc
+  rm -f "$out" "$dl"
+  [ "${2:-}" = any ] || array_locked || { echo "the array is already unlocked ($(var_get fsState)) - no request made"; return 3; }
+  code=$(curl -s --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --cert "$CLIENT_PEM" --key "$CLIENT_PEM" -H "X-Remote-Keyfile-CA: $(ca_fps)" \
+    --connect-timeout "$ATTEMPT_TIMEOUT" -m "$((ATTEMPT_TIMEOUT * 2))" -o "$dl" -w '%{http_code}' "$(server_url)/v1/passphrase"); rc=$?
+  if [ $rc != 0 ]; then rm -f "$dl"; expired_msg && return 2; echo "key server unreachable: $(curl_reason $rc)"; return 1; fi
+  case $code in
+    200) ;;
+    403) rm -f "$dl"; echo "the key server refused this server's certificate (removed or replaced there?)"; return 2 ;;
+    *) rm -f "$dl"; echo "key server answered HTTP $code"; return 1 ;;
+  esac
+  openssl pkeyutl -decrypt -inkey "$CLIENT_PEM" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+    -pkeyopt rsa_mgf1_md:sha256 -in "$dl" -out "$out" >/dev/null 2>&1; rc=$?
+  rm -f "$dl"
+  [ $rc = 0 ] && [ -s "$out" ] || { rm -f "$out"; echo "could not decrypt the passphrase with this server's key"; return 2; }
+}
+
+check_server() {  # GET /v1/check over mutual TLS: connection both ways + a passphrase ready for us; nothing secret sent
+  local body code rc w
+  body=$(mktemp) || return 1
+  code=$(curl -s --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --cert "$CLIENT_PEM" --key "$CLIENT_PEM" -H "X-Remote-Keyfile-CA: $(ca_fps)" \
+    --connect-timeout "$ATTEMPT_TIMEOUT" -m "$((ATTEMPT_TIMEOUT * 2))" -o "$body" -w '%{http_code}' "$(server_url)/v1/check"); rc=$?
+  if [ $rc != 0 ]; then rm -f "$body"; expired_msg && return 2; echo "key server unreachable: $(curl_reason $rc)"; return 1; fi
+  case $code in
+    200) RENEW_NOTE=""
+         grep -q '"renewal": true' "$body" && RENEW_NOTE=" A renewed certificate is waiting on the key server: Renew certificate (Pairing) collects it."
+         w=$(grep -o '"renew_window": [0-9]*' "$body" | grep -o '[0-9]*$')
+         [ -n "$w" ] && [ "$w" != "$(cat "$WINDOW_FILE" 2>/dev/null)" ] && echo "$w" > "$WINDOW_FILE" 2>/dev/null
+         w=$(grep -o '"cas": \[[^]]*\]' "$body" | grep -o '[0-9a-f]\{64\}' | sort | paste -sd, -)
+         [ -n "$w" ] && [ "$w" != "$(ca_fps)" ] && update_ca "$w"
+         rm -f "$body"; echo "connected with this server's certificate; the key server holds a passphrase encrypted for it, ready to send.$RENEW_NOTE" ;;
+    403) rm -f "$body"; echo "the key server refused this server's certificate (removed or replaced there?)"; return 2 ;;
+    409) echo "connected, but $(head -c 200 "$body")"; rm -f "$body"; return 2 ;;
+    404) rm -f "$body"; echo "connected, but this key server is too old to check without sending the passphrase (update it)"; return 1 ;;
+    *) rm -f "$body"; echo "key server answered HTTP $code"; return 1 ;;
+  esac
+}
+
+luks_devices() { blkid -t TYPE=crypto_LUKS -o device 2>/dev/null; }   # in no meaningful order
+
+# check_key file : 0 = opens an encrypted disk, 1 = opens none, 2 = no encrypted disk found to check against.
+# Tries each encrypted disk until one opens: a disk outside the array and pools (Unassigned Devices, a disk
+# from another system) may have its own passphrase, and must not make the right one look wrong.
+# Prints the disk it opened, plus any it did not; or, when it opens none, how many were tried.
+check_key() {
+  local dev miss="" n=0
+  while read -r dev; do
+    [ -n "$dev" ] || continue
+    n=$((n + 1))
+    if cryptsetup luksOpen --test-passphrase --key-file "$1" "$dev" >/dev/null 2>&1; then
+      echo "$dev${miss:+ (it does not open$miss)}"; return 0
+    fi
+    miss="$miss $dev"
+  done < <(luks_devices)
+  [ $n = 0 ] && return 2
+  echo "any of the $n encrypted disk(s):$miss"; return 1
+}
+
+TMPD=""
+cleanup() { [ -n "${TMPD:-}" ] && rm -rf "$TMPD"; return 0; }
+trap cleanup EXIT
+new_tmp() { TMPD=$(umask 077; mktemp -d /root/.remote-keyfile.XXXXXX); }   # /root is RAM, like the keyfile
+
+take_lock() { exec 9>"$LOCK"; flock -n 9 || { echo "another remote-keyfile worker is running"; exit 1; }; }
+
+# What can be known at boot before emhttp is up: autostart (disk.cfg) and safe mode (kernel command line).
+early_boot_refusal() {
+  local s
+  s=$(sed -n 's/^startArray="\(.*\)"$/\1/p' "$DISK_CFG" 2>/dev/null | head -n1)
+  [ "$s" = no ] && { echo "array autostart is off (Settings, Disk Settings); start it with Fetch and unlock now"; return; }
+  grep -qw unraidsafemode "$CMDLINE" 2>/dev/null && echo "safe mode"
+  return 0
+}
+
+wait_for() {  # seconds cmd... : poll every second until cmd succeeds
+  local end=$(( $(date +%s) + $1 )); shift
+  until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 1; done
+}
+
+# --- the worker ----------------------------------------------------------------------------------------------
+cmd_worker() {  # boot|fetch
+  local why=$1 out rc n=0 end dev
+  read_conf
+  if [ "$ENABLED" != yes ]; then logq "$why: Remote Keyfile is disabled - nothing fetched"; exit 0; fi
+  require_paired; take_lock; new_tmp
+  if [ -f "$KEYFILE" ]; then log "$why: a keyfile is already at $KEYFILE - left alone"; exit 0; fi
+  if [ "$why" = boot ]; then
+    out=$(early_boot_refusal)
+    if [ -n "$out" ]; then log "$why: nothing fetched: $out"; exit 0; fi
+    if [ "$CHECK_FIRST" = yes ] && [ "$LATE_START" != yes ]; then
+      log "$why: \"check the array first\" needs late start on - fetching without waiting"
+    elif [ "$CHECK_FIRST" = yes ]; then
+      logq "$why: waiting for Unraid to read the array before fetching"
+      if ! wait_for "$EMHTTP_WAIT" emhttp_up; then
+        log "ERROR $why: emhttp did not come up within ${EMHTTP_WAIT}s - nothing fetched"
+        notify fail "Passphrase not fetched" "Unraid did not come up within ${EMHTTP_WAIT}s."; exit 1
+      fi
+      local calm=0 t=0   # let emhttp finish reading the disks and its own autostart attempt settle: 10 s Stopped
+      while [ $t -lt "$((AUTOSTART_GRACE + 30))" ] && [ $calm -lt 10 ]; do
+        if [ "$(var_get fsState)" = Stopped ]; then calm=$((calm + 1)); else calm=0; fi
+        sleep 1; t=$((t + 1))
+      done
+      if array_started; then log "$why: the array is already started - nothing fetched"; exit 0; fi
+      out=$(start_refusal)
+      if [ -n "$out" ]; then
+        log "$why: the array can't be started ($out) - nothing fetched"
+        notify fail "Passphrase not fetched" "The array can't be started: $out. Nothing was requested from the key server."; exit 0
+      fi
+      logq "$why: the array is ready to start"
+    fi
+  elif out=$(start_refusal) && [ -n "$out" ]; then   # Fetch: checked again here, in case it changed
+    log "$why: the array can't be started ($out) - nothing fetched"; exit 0
+  fi
+  end=$(( $(date +%s) + RETRY_FOR ))
+  log "$why: fetching the passphrase from key server $SERVER_HOST, API port $SERVER_PORT (retrying for up to ${RETRY_FOR}s)"
+  while :; do
+    n=$((n + 1))
+    out=$(fetch_key "$TMPD/key"); rc=$?
+    [ $rc = 0 ] && break
+    if [ $rc = 3 ]; then log "$why: $out"; exit 0; fi
+    if [ $rc = 2 ]; then
+      log "ERROR $why: $out - the passphrase is needed to start the array"
+      notify fail "Passphrase not received" "$out. Start the array with the passphrase."; exit 1
+    fi
+    if [ "$(date +%s)" -ge "$end" ]; then
+      log "ERROR $why: no passphrase after $n attempt(s), last: $out - the passphrase is needed to start the array"
+      notify fail "Key server unreachable" "No passphrase after $n attempt(s) ($out). Start the array with the passphrase."
+      exit 1
+    fi
+    [ $n = 1 ] && logq "$why: attempt 1 failed ($out), retrying every ${RETRY_INTERVAL}s"
+    sleep "$RETRY_INTERVAL"
+  done
+
+  dev=$(check_key "$TMPD/key"); rc=$?
+  if [ $rc = 1 ]; then
+    log "ERROR $why: the passphrase from the key server does not open $dev - not used"
+    notify fail "Wrong passphrase" "The passphrase from the key server does not open the encrypted disks. Start the array with the passphrase."
+    exit 1
+  fi
+  chmod 600 "$TMPD/key" && mv -f "$TMPD/key" "$KEYFILE"
+  if [ $rc = 2 ]; then log "$why: keyfile in place after $n attempt(s) (no encrypted disk found to check it against)"
+  else log "$why: keyfile in place after $n attempt(s), checked against $dev"; fi
+
+  # Unraid starts the array itself if the keyfile was there in time. Otherwise start it here, if that is safe.
+  if ! wait_for "$EMHTTP_WAIT" emhttp_up; then
+    rm -f "$KEYFILE"; log "ERROR $why: emhttp did not come up within ${EMHTTP_WAIT}s - keyfile deleted"; exit 1
+  fi
+  rc=$(emhttp_age); rc=$(( AUTOSTART_GRACE - ${rc:-0} ))   # give Unraid's autostart its chance first
+  [ "$rc" -gt 0 ] && wait_for "$rc" fs_not_stopped
+  if [ "$(var_get fsState)" = Stopped ]; then
+    out=$(late_start_refusal)
+    if [ "$LATE_START" != yes ]; then
+      log "$why: the array did not start on its own and late start is off"
+    elif [ -n "$out" ]; then
+      log "$why: the array did not start on its own; not starting it: $out"
+      notify fail "Array not started" "The keyfile is in place but the array was not started: $out."
+    else
+      log "$why: the array did not start on its own; starting it now"
+      if out=$("$EMCMD" 'cmdStart=Start' 2>&1); then logq "$why: start requested"
+      else log "ERROR $why: start request failed: $out"; fi
+    fi
+  fi
+
+  local sw; sw=$(start_wait)
+  if wait_for "$sw" array_started; then
+    rm -f "$KEYFILE"; log "$why: array started - keyfile deleted"
+    notify ok "Array started" "The array was unlocked with the passphrase from the key server."
+  else
+    rm -f "$KEYFILE"; log "$why: array not started within $((sw / 60)) min - keyfile deleted"
+  fi
+}
+
+require_enabled() { [ "$ENABLED" = yes ] || { echo "Remote Keyfile is disabled - enable it first (Settings -> Remote Keyfile)"; exit 1; }; }
+
+cmd_fetch() {  # run the worker now, detached, so the webGUI request returns at once
+  read_conf; require_enabled; require_paired
+  array_stopped || { echo "The array is not stopped: there is nothing to unlock."; exit 1; }
+  local out; out=$(start_refusal)
+  [ -z "$out" ] || { echo "The array can't be started now ($out) - nothing requested."; exit 1; }
+  if ! (exec 9>"$LOCK"; flock -n 9); then echo "A worker is already running - see the log."; exit 1; fi
+  setsid "$SELF" worker fetch </dev/null >/dev/null 2>&1 &
+  echo "Fetching the passphrase in the background - see the log."
+}
+
+cmd_verify() {  # the passphrase now, whatever the array's state: check it against an encrypted disk, delete it at once
+  read_conf; require_enabled; require_paired; new_tmp
+  local out rc dev state
+  state=$(var_get fsState); state=${state:-unknown}
+  logq "verify: fetching the passphrase to check it (array: $state); it is deleted right after"
+  out=$(fetch_key "$TMPD/key" any); rc=$?
+  if [ $rc != 0 ]; then echo "FAILED: $out"; logq "verify FAILED: $out"; cleanup; return 1; fi
+  dev=$(check_key "$TMPD/key"); rc=$?
+  cleanup   # the passphrase is gone from here on
+  case $rc in
+    0) echo "OK - the key server's passphrase opens $dev. It was deleted again right away."
+       logq "verify OK: passphrase opens $dev (deleted)" ;;
+    1) echo "FAILED: the key server's passphrase does not open $dev. Set the right one with New passphrase on the key server, then Re-pair."
+       logq "verify FAILED: passphrase does not open $dev"; return 1 ;;
+    2) echo "Not checked: no encrypted disk found to check it against. The passphrase was received and deleted again."
+       logq "verify: no encrypted disk found to check against (deleted)"; return 1 ;;
+  esac
+}
+
+cmd_test() {
+  read_conf; require_enabled; require_paired; new_tmp
+  local out rc dev
+  out=$(check_server); rc=$?
+  if [ $rc != 0 ]; then echo "FAILED: $out"; logq "test FAILED: $out"; cleanup; return 1; fi
+  if ! array_locked; then   # nothing secret is requested once the array is unlocked
+    echo "OK - $out. (The array is unlocked, so the passphrase itself was not fetched or checked against the disk.)"
+    logq "test OK: key server check passed (array unlocked: passphrase not fetched)"; cleanup; return 0
+  fi
+  echo "Key server: $out"
+  out=$(fetch_key "$TMPD/key"); rc=$?
+  if [ $rc != 0 ]; then echo "FAILED: $out"; logq "test FAILED: $out"; cleanup; return 1; fi
+  dev=$(check_key "$TMPD/key"); rc=$?
+  case $rc in
+    0) echo "OK - passphrase received and decrypted, and it opens $dev"; logq "test OK: passphrase opens $dev" ;;
+    1) echo "FAILED: passphrase received and decrypted, but it does not open $dev"
+       logq "test FAILED: passphrase does not open $dev" ;;
+    2) echo "OK - passphrase received and decrypted; no encrypted disk found to check it against"
+       logq "test OK (not checked: no encrypted disk found)"; rc=0 ;;
+  esac
+  cleanup   # also runs when called in a subshell, where the EXIT trap is not inherited
+  return $rc
+}
+
+client_info() {  # "name, certificate expires DATE"
+  [ -s "$CLIENT_PEM" ] || return 0
+  printf '%s, certificate expires %s' \
+    "$(openssl x509 -in "$CLIENT_PEM" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^ *commonName *= *//p')" \
+    "$(openssl x509 -in "$CLIENT_PEM" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+}
+
+cmd_status() {
+  read_conf
+  echo "remote-keyfile  config=$CONF"
+  [ "$ENABLED" = yes ] || echo "  DISABLED: nothing is fetched at boot"
+  if paired; then echo "  key server: $SERVER_HOST  API port: $SERVER_PORT  client: $(client_info)"
+  else echo "  not paired with a key server"; fi
+  echo "  retry for: ${RETRY_FOR}s every ${RETRY_INTERVAL}s (timeout ${ATTEMPT_TIMEOUT}s)  late start: $LATE_START  notify: $NOTIFY"
+  echo "  array: $(var_get mdState)/$(var_get fsState)  autostart: $(var_get startArray)"
+  if [ -f "$KEYFILE" ]; then echo "  keyfile: present at $KEYFILE"; else echo "  keyfile: none"; fi
+  if pgrep -f "$SELF worker" >/dev/null; then echo "  worker: running"; fi
+  return 0
+}
+
+# --- client bundle, by paste or by pairing code (PROTOCOL.md) ---------------------------------------------------
+pair_hmac() {  # code label [file] -> hex
+  local code=$1 label=$2
+  { printf '%s' "$label"; [ -n "${3:-}" ] && cat "$3"; } | openssl dgst -sha256 -hmac "$code" -r | cut -c1-64
+}
+norm_code() { local c; c=$(tr -dc 'A-Za-z0-9' <<<"$1" | tr '[:lower:]' '[:upper:]'); [[ $c =~ ^[$CODE_ALPHABET]{16}$ ]] && echo "$c"; }
+show_code() { echo "${1:0:4}-${1:4:4}-${1:8:4}-${1:12:4}"; }
+pair_state() { printf '%s\n%s\n' "$1" "$2" > "$PAIR_DIR/state"; }   # waiting|received|done|failed, message
+pair_fail() {  # message : failed for good: keep only what the page shows (state, server, port), drop the code and the answer
+  rm -f "$PAIR_DIR/code" "$PAIR_DIR/body" "$PAIR_DIR/hdr" "$PAIR_DIR/mac" "$PAIR_DIR/bundle" "$PAIR_DIR/tries"
+  pair_state failed "$1"
+}
+
+install_bundle() {  # file [host port] : check and install a client bundle, point the settings at it
+  local f=$1 host=${2:-} port=${3:-} url d name rc=0
+  d=$(umask 077; mktemp -d /root/.remote-keyfile-b.XXXXXX)
+  awk -v d="$d" '/-----BEGIN CERTIFICATE-----/{c++; out=d "/cert" c} /-----BEGIN PRIVATE KEY-----/{out=d "/key"}
+                 out{print > out} /-----END /{out=""}' "$f"
+  if [ -z "$host" ]; then   # the bundle says where its key server is: "# url: https://host:port"
+    url=$(tr -d '\r' < "$f" | sed -n 's/^# url: *//p' | head -n1); url=${url#https://}; url=${url%/}
+    host=${url%%:*}; port=8443; [[ $url == *:* ]] && port=${url##*:}
+  fi
+  name=$(tr -d '\r' < "$f" | sed -n 's/^# Remote Keyfile client bundle for: *//p' | head -n1)
+  if [ ! -s "$d/cert1" ] || [ ! -s "$d/key" ] || [ ! -s "$d/cert2" ]; then
+    echo "not a Remote Keyfile client bundle (needs the certificate, the private key and the CA)"; rc=1
+  elif ! cat "$d"/cert[2-9] > "$d/cas" || grep -q 'PRIVATE KEY' "$d/cas"; then
+    echo "not a Remote Keyfile client bundle"; rc=1
+  elif [ "$(openssl x509 -in "$d/cert1" -noout -pubkey 2>/dev/null | sha256sum)" != "$(openssl pkey -in "$d/key" -pubout 2>/dev/null | sha256sum)" ]; then
+    echo "the private key does not belong to the certificate"; rc=1
+  elif ! openssl verify -CAfile "$d/cas" "$d/cert1" >/dev/null 2>&1; then
+    echo "the certificate was not issued by the CA in the bundle"; rc=1
+  elif ! valid_host "$host" || ! valid_port "$port"; then
+    echo "no usable key server address in the bundle"; rc=1
+  else
+    read_conf; mkdir -p "$PLUGIN_DIR"
+    (umask 077; cat "$d/cert1" "$d/key" > "$CLIENT_PEM.new"; cp "$d/cas" "$CA_PEM.new")
+    mv -f "$CLIENT_PEM.new" "$CLIENT_PEM"; mv -f "$CA_PEM.new" "$CA_PEM"
+    SERVER_HOST=$host SERVER_PORT=$port
+    write_conf >/dev/null
+    log "installed the client bundle${name:+ for $name}; key server $host, API port $port"
+  fi
+  rm -rf "$d"
+  return $rc
+}
+
+cmd_install_bundle() {  # file
+  [ -f "${1:-}" ] || { echo "usage: remote-keyfile install-bundle FILE"; exit 1; }
+  install_bundle "$1" || exit 1
+  echo "Test: $( (cmd_test) 2>&1 )"   # installed either way; the test result is reported, not fatal
+}
+
+cmd_unpair() {  # remove this server's certificate + private key and the CA; keep the key server's address
+  read_conf
+  if pgrep -f "$SELF worker" >/dev/null; then echo "Not deleted: the boot worker is running right now - try again when it has finished"; exit 1; fi
+  pkill -f "$SELF pair-poll" 2>/dev/null; rm -rf "$PAIR_DIR"
+  local was=$SERVER_HOST name
+  name=$(openssl x509 -in "$CLIENT_PEM" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^ *commonName *= *//p')
+  rm -f "$CLIENT_PEM" "$CA_PEM" "$WINDOW_FILE"
+  logq "pairing deleted (was ${name:-?} with key server ${was:-?})"
+  echo "Pairing deleted: this server no longer has a certificate for ${was:-the key server} and will not fetch its passphrase at boot. The address is kept, to pair again."
+  echo "Also remove ${name:-it} on the key server (its list of servers), so that certificate can never be used."
+}
+
+cmd_set_server() {  # host port : save the key server's address as given (empty allowed); Test checks it
+  local host=$1 port=$2
+  valid_port "$port" || { echo "The API port must be 1 to 65535"; exit 1; }
+  read_conf
+  SERVER_HOST=$host SERVER_PORT=$port; write_conf >/dev/null || exit 1
+  if [ -n "$host" ]; then logq "key server address set to $host, API port $port"; echo "Saved: key server $host, API port $port"
+  else logq "key server address cleared"; echo "Saved: no key server address"; fi
+}
+
+cmd_renew() {  # collect the renewed certificate the key server allowed: same key, so the passphrase still works
+  read_conf; require_paired; new_tmp
+  local code rc end
+  code=$(curl -s --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --cert "$CLIENT_PEM" --key "$CLIENT_PEM" -H "X-Remote-Keyfile-CA: $(ca_fps)" \
+    --connect-timeout 5 -m 20 -X POST -o "$TMPD/new.pem" -w '%{http_code}' "$(server_url)/v1/renew"); rc=$?
+  if [ $rc != 0 ]; then expired_msg && exit 2; echo "Key server unreachable: $(curl_reason $rc)"; exit 1; fi
+  case $code in
+    200) ;;
+    404) echo "Not renewed: $(head -c 300 "$TMPD/new.pem" | tr -d '\r')"; exit 3 ;;
+    403) echo "The key server refused this server's certificate (removed or replaced there?)"; exit 1 ;;
+    *) echo "Key server answered HTTP $code"; exit 1 ;;
+  esac
+  # It must be for our own key, from our CA, and readable: otherwise keep the current one.
+  if [ "$(openssl x509 -in "$TMPD/new.pem" -noout -pubkey 2>/dev/null)" != "$(openssl pkey -in "$CLIENT_PEM" -pubout 2>/dev/null)" ]; then
+    log "ERROR renewal: the certificate from the key server is not for this server's key - not installed"; exit 1
+  fi
+  openssl verify -CAfile "$CA_PEM" "$TMPD/new.pem" >/dev/null 2>&1 || { log "ERROR renewal: the new certificate is not from the key server's CA - not installed"; exit 1; }
+  if ! (umask 077; { cat "$TMPD/new.pem"; openssl pkey -in "$CLIENT_PEM"; } > "$CLIENT_PEM.new") \
+     || ! mv -f "$CLIENT_PEM.new" "$CLIENT_PEM"; then
+    rm -f "$CLIENT_PEM.new"; log "ERROR renewal: could not write $CLIENT_PEM"; exit 1
+  fi
+  end=$(openssl x509 -in "$CLIENT_PEM" -noout -enddate | sed 's/^notAfter=//')
+  log "certificate renewed: it now expires $end (same key and passphrase)"
+  echo "Renewed: the certificate now expires $end. Same key and passphrase, no re-pairing."
+  echo "Test: $(check_server)"   # first use of the new certificate: the key server then refuses the old one
+}
+
+cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn while there is time to act
+  read_conf
+  [ "$ENABLED" = yes ] && paired && [ -n "$SERVER_HOST" ] || exit 0
+  local left out rc
+  left=$(cert_days_left) || exit 0
+  if out=$(expired_msg); then
+    log "ERROR certificate: $out"
+    notify fail "Certificate expired" "The key server refuses this server until it is paired again: New passphrase on the key server, then Re-pair here."
+    exit 1
+  fi
+  out=$(check_server); rc=$?
+  if [ $rc = 0 ] && [[ $out == *"A renewed certificate is waiting"* ]]; then
+    out=$( (cmd_renew) 2>&1 ); rc=$?
+    [ $rc = 0 ] && { notify ok "Certificate renewed" "$(head -n1 <<< "$out")"; exit 0; }
+  elif [ $rc = 0 ]; then
+    out="the key server has not allowed a renewal yet (if this server's renewals need approval: Renew on the key server)"
+  fi
+  local window; window=$(cat "$WINDOW_FILE" 2>/dev/null); [[ $window =~ ^[0-9]+$ ]] || window=30
+  [ "$left" -le "$window" ] || exit 0   # not due yet: nothing to warn about
+  # Renewal is due (or needs approval) and has not happened: warn at 14 and 7 days, then every day from 3.
+  if [ "$left" -eq 14 ] || [ "$left" -eq 7 ] || [ "$left" -le 3 ]; then
+    log "certificate expires in $left day(s) and is not renewed: $(head -n1 <<< "$out")"
+    notify warn "Certificate expires in $left day(s)" "Not renewed: $(head -n1 <<< "$out"). If its renewals need approval, allow it on the key server (Renew). After it expires the server must be paired again."
+  fi
+  exit 0
+}
+
+cmd_check_server() {  # [host [port]] : connect to the key server (default: the saved one); asks for nothing secret
+  read_conf
+  local host=${1-$SERVER_HOST} port=${2:-$SERVER_PORT} rc http
+  [ -n "$host" ] || { echo "Enter the key server's host name or IP address first"; exit 1; }
+  valid_host "$host" || { echo "$host can't be used in an address (spaces, quotes, slashes or @)"; exit 1; }
+  valid_port "$port" || { echo "The API port must be 1 to 65535"; exit 1; }
+  if paired; then   # the real thing: mutual TLS with this server's certificate, and a passphrase ready for it
+    case $host in *:*) SERVER_HOST="[$host]" ;; *) SERVER_HOST=$host ;; esac
+    SERVER_PORT=$port ATTEMPT_TIMEOUT=5
+    http=$(curl -s -o /dev/null -w '%{http_code}' --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --connect-timeout 5 -m 10 \
+      -X POST "$(server_url)/v1/pair"); rc=$?
+    case $rc in
+      51|60) if server_ca_known "$host" "$port"; then
+               echo "Reached $host:$port, but $host is not a name in the key server's certificate (SERVER_NAMES on the key server)"
+             else
+               echo "Reached $host:$port, but its certificate is not from a CA this server trusts: the key server changed its CA (CA rollover) while this server was offline, or this is a different key server - pair again"
+             fi; exit 1 ;;
+      35|56|58) echo "Reached $host:$port, but no key server with this server's CA answered there"; exit 1 ;;
+      0) [ "$http" = 400 ] || [ "$http" = 202 ] || { echo "$host:$port answered (HTTP $http) but is not the key server's API port (the web UI port?)"; exit 1; } ;;
+      *) echo "Can't reach $host:$port: $(curl_reason $rc)"; exit 1 ;;
+    esac
+    local out; out=$(check_server) || { echo "$out"; exit 1; }
+    grep -q "A renewed certificate is waiting" <<< "$out" && RENEW_NOTE=" A renewed certificate is waiting on the key server: Renew certificate (Pairing) collects it."
+    echo "Connected to $host:$port with this server's certificate. The key server holds a passphrase encrypted for it, ready to send.${RENEW_NOTE:-}"; return 0
+  fi
+  # not paired: no CA to check against yet; is a Remote Keyfile key server's API listening there?
+  http=$(curl -sk -o /dev/null -w '%{http_code}' --proto '=https' --tlsv1.3 --connect-timeout 5 -m 10 \
+    -X POST "https://$(case $host in *:*) echo "[$host]" ;; *) echo "$host" ;; esac):$port/v1/pair"); rc=$?
+  case $rc in
+    0) if [ "$http" = 400 ] || [ "$http" = 202 ]; then echo "Reached a Remote Keyfile key server at $host:$port (its certificate is checked when you pair)"
+       else echo "$host:$port answered (HTTP $http) but is not a key server's API port (the web UI port?)"; exit 1; fi ;;
+    35|56|58) echo "Reached $host:$port, but it does not speak TLS 1.3 like a key server's API"; exit 1 ;;
+    *) echo "Can't reach $host:$port: $(curl_reason $rc)"; exit 1 ;;
+  esac
+}
+
+cmd_pair() {  # server [--port N] : make this server's code, wait for the key server, then ask for its code
+  local host="" port=8443 a code
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+      --port) port=${1:-}; shift ;;
+      *) [ -z "$host" ] && host=$a ;;
+    esac
+  done
+  valid_host "$host" || { echo "Give the key server's host name or IP address"; exit 1; }
+  valid_port "$port" || { echo "The API port must be 1 to 65535"; exit 1; }
+  pkill -f "$SELF pair-poll" 2>/dev/null
+  rm -rf "$PAIR_DIR"; (umask 077; mkdir -p "$PAIR_DIR")
+  code=$(LC_ALL=C tr -dc "$CODE_ALPHABET" < /dev/urandom | head -c 16)
+  echo "$code" > "$PAIR_DIR/code"; echo "$host" > "$PAIR_DIR/server"; echo "$port" > "$PAIR_DIR/port"
+  pair_state waiting "contacting $host, API port $port"
+  setsid "$SELF" pair-poll </dev/null >/dev/null 2>&1 &
+  echo "Pairing code of this server: $(show_code "$code")"
+  echo "1. On the key server: Add an Unraid server with this code, or run:"
+  echo "     docker exec -it <container> keyserver add $(hostname) --code $(show_code "$code")"
+  echo "2. The key server then shows its own code. Enter it here: remote-keyfile pair-confirm CODE"
+}
+
+cmd_pair_poll() {  # wait for the key server to accept this server's code; keep its (still locked) answer
+  local code host port url id http end t n=0
+  code=$(cat "$PAIR_DIR/code") host=$(cat "$PAIR_DIR/server") port=$(cat "$PAIR_DIR/port")
+  url="https://$host:$port"
+  end=$(( $(date +%s) + 1800 ))
+  id=$(pair_hmac "$code" id)
+  logq "pairing with $host, API port $port started"
+  while :; do
+    n=$((n + 1))
+    # stop if this pairing was cancelled or replaced by a new one
+    [ "$(cat "$PAIR_DIR/code" 2>/dev/null)" = "$code" ] || { logq "pairing with $host stopped (cancelled or replaced)"; return 0; }
+    # Not verified yet (-k): the answer is locked with both codes and signed with them, see PROTOCOL.md.
+    http=$(curl -sk --tlsv1.3 --proto '=https' --connect-timeout 5 -m 20 -D "$PAIR_DIR/hdr" -o "$PAIR_DIR/body" \
+      -w '%{http_code}' --data-urlencode "id=$id" "$url/v1/pair") || http=000
+    case $http in
+      200) break ;;
+      202) pair_state waiting "waiting for this server's code to be entered on the key server" ;;
+      000) pair_state waiting "key server not reachable yet (attempt $n)" ;;
+      *)   t="key server answered HTTP $http: $(head -c 300 "$PAIR_DIR/body" 2>/dev/null | tr -d '\r')"
+           pair_fail "$t"; logq "pairing FAILED: $t"; return 1 ;;
+    esac
+    if [ "$(date +%s)" -ge "$end" ]; then pair_fail "timed out - start pairing again"; logq "pairing timed out"; return 1; fi
+    sleep 5
+  done
+  tr -d '\r' < "$PAIR_DIR/hdr" | sed -n 's/^[Xx]-[Pp]air-[Mm]ac: *\([0-9a-f]*\).*/\1/p' | tail -n1 > "$PAIR_DIR/mac"
+  tr -d '\r' < "$PAIR_DIR/hdr" | sed -n 's/^[Xx]-[Cc]lient-[Nn]ame: *//p' | tail -n1 > "$PAIR_DIR/name"
+  rm -f "$PAIR_DIR/hdr"; echo 0 > "$PAIR_DIR/tries"
+  pair_state received "the key server accepted this server's code - now enter the code it shows"
+  logq "pairing: key server accepted the code, waiting for its code"
+}
+
+cmd_pair_confirm() {  # code shown by the key server: unlock its answer, check it, install
+  local s p t tries
+  [ "$(sed -n 1p "$PAIR_DIR/state" 2>/dev/null)" = received ] || { echo "Nothing to confirm: generate a pairing code first and enter it on the key server"; exit 1; }
+  s=$(norm_code "${1:-}") || { echo "That is not a pairing code (16 letters/digits, e.g. ABCD-EFGH-JKLM-NPQR)"; exit 1; }
+  p=$(cat "$PAIR_DIR/code")
+  if [ "$(cat "$PAIR_DIR/mac")" != "$(pair_hmac "$p$s" $'resp\n' "$PAIR_DIR/body")" ]; then
+    tries=$(( $(cat "$PAIR_DIR/tries") + 1 )); echo $tries > "$PAIR_DIR/tries"
+    if [ $tries -ge 5 ]; then
+      pair_fail "the key server's code did not match 5 times - start pairing again"
+      logq "pairing FAILED: key server code did not match 5 times"; echo "Did not match 5 times - pairing cancelled. Start again."; exit 1
+    fi
+    echo "That code does not match what the key server sent (try $tries of 5). Check it on the key server's page."
+    logq "pairing: key server code did not match (try $tries)"; exit 1
+  fi
+  if ! RK_CODE="$p$s" openssl enc -d -aes-256-cbc -pbkdf2 -iter "$PBKDF2_ITER" -pass env:RK_CODE -in "$PAIR_DIR/body" -out "$PAIR_DIR/bundle" 2>/dev/null; then
+    pair_fail "could not unlock the answer"; logq "pairing FAILED: decrypt"; echo "FAILED: could not unlock the answer"; exit 1
+  fi
+  rm -f "$PAIR_DIR/body" "$PAIR_DIR/code"
+  if ! t=$(install_bundle "$PAIR_DIR/bundle" "$(cat "$PAIR_DIR/server")" "$(cat "$PAIR_DIR/port")"); then
+    pair_fail "$t"; logq "pairing FAILED: $t"; echo "FAILED: $t"; exit 1
+  fi
+  rm -f "$PAIR_DIR/bundle"
+  t=$( (cmd_test) 2>&1 ) || true
+  echo "Paired as $(cat "$PAIR_DIR/name" 2>/dev/null). Test: $t"
+  rm -rf "$PAIR_DIR"   # finished: nothing left to show or confirm
+}
+
+cmd_pair_status() {
+  [ -f "$PAIR_DIR/state" ] || { echo "state=none"; return 0; }
+  echo "state=$(sed -n 1p "$PAIR_DIR/state")"
+  echo "message=$(sed -n 2p "$PAIR_DIR/state")"
+  echo "server=$(cat "$PAIR_DIR/server" 2>/dev/null)"
+  echo "port=$(cat "$PAIR_DIR/port" 2>/dev/null)"
+  if [ -f "$PAIR_DIR/code" ] && [ "$(sed -n 1p "$PAIR_DIR/state")" = waiting ]; then echo "code=$(show_code "$(cat "$PAIR_DIR/code")")"; fi
+  echo "host=$(hostname)"
+}
+
+case "${1:-}" in
+  boot) setsid "$SELF" worker boot </dev/null >/dev/null 2>&1 & ;;   # detach and return at once
+  worker) cmd_worker "${2:-boot}" ;;
+  fetch) cmd_fetch ;;
+  test) cmd_test ;;
+  verify) cmd_verify ;;
+  status) cmd_status ;;
+  client-info) read_conf; client_info; echo ;;
+  pair) shift; cmd_pair "$@" ;;
+  set-server) cmd_set_server "${2:-}" "${3:-8443}" ;;
+  check-server) shift; cmd_check_server "$@" ;;
+  renew) cmd_renew ;;
+  auto-renew) cmd_auto_renew ;;
+  unpair) cmd_unpair ;;
+  re-pair) read_conf; [ -n "$SERVER_HOST" ] || { echo "No key server set yet: use pair SERVER"; exit 1; }
+           cmd_pair "$SERVER_HOST" --port "$SERVER_PORT" ;;
+  pair-confirm) cmd_pair_confirm "${2:-}" ;;
+  pair-poll) cmd_pair_poll ;;
+  pair-status) cmd_pair_status ;;
+  pair-cancel) pkill -f "$SELF pair-poll" 2>/dev/null; rm -rf "$PAIR_DIR"; echo "pairing cancelled" ;;
+  install-bundle) cmd_install_bundle "${2:-}" ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

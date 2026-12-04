@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommunityApplications>
+  <Profile>Remote Keyfile: an Unraid plugin that unlocks an encrypted array at boot with a passphrase it fetches over mutual TLS from its own key server, which runs as a Docker container on another machine. Report problems and ask questions on GitHub Issues.</Profile>
+  <Icon>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/icon.svg</Icon>
+  <WebPage>https://github.com/maxandcheeses/unraid-remote-keyfile</WebPage>
+</CommunityApplications>
