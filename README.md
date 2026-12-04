@@ -328,6 +328,13 @@ pair-confirm CODE | re-pair | renew | install-bundle FILE | unpair`
   `pkgMD5` on main, and pushes the key server image to `ghcr.io` with the same version. See
   [AGENTS.md](AGENTS.md).
 
+## Support
+
+Questions and bugs: [GitHub issues](https://github.com/maxandcheeses/unraid-remote-keyfile/issues). If the
+plugin saves you typing the passphrase after every reboot, you can buy me a coffee:
+
+[![Buy me a coffee](https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%F0%9F%A4%96&slug=maxwellluong&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff)](https://www.buymeacoffee.com/maxwellluong)
+
 ## License
 
 [GPL-3.0](LICENSE)

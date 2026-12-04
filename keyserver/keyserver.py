@@ -68,6 +68,7 @@ CLIENTS, PENDING = f"{DATA}/clients", f"{DATA}/pending"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # 32 symbols, no 0/O/1/I: 16 of them = 80 bits
 SERVER_DAYS, CLIENT_DAYS, RENEW_DAYS = 825, 3650, 30
+APP_TITLE = "Remote Keyfile - for Unraid"   # the web UI's name (header, browser tab, footer)
 CA_YEARS_DEFAULT, CA_YEARS_MIN, CA_YEARS_MAX = 20, 2, 50   # lifetime of new CAs (setting, or CA_YEARS)
 EXPIRY_CHOICES = [("1y", "1 year"), ("2y", "2 years"), ("5y", "5 years"), ("10y", "10 years"),
                   ("90d", "90 days"), ("30d", "30 days")]
@@ -1062,7 +1063,7 @@ class AdminHandler(BaseHandler):
     def page(self, title, body, s=None, code=200, headers=(), on=""):
         nonce = secrets.token_urlsafe(16)
         th = self.theme()
-        nav = '<span class="brand">Remote Keyfile</span>'
+        nav = f'<span class="brand">{esc(APP_TITLE)}</span>'
         toggle = ('<label class="theme" for="theme" title="Theme"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">'
                   '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>'
                   '<path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg>'
@@ -1076,11 +1077,11 @@ class AdminHandler(BaseHandler):
                     '<button class="link">Log out</button></form>')
         else:
             nav += f'<span style="flex:1"></span>{toggle}'
-        foot = (f'<footer><span>Remote Keyfile key server &middot; {len(client_names())} server(s)</span>'
+        foot = (f'<footer><span>{esc(APP_TITLE)} key server &middot; {len(client_names())} server(s)</span>'
                 f'<span>API port {esc(os.environ.get("PORT", "8443"))} &middot; web UI port {esc(os.environ.get("ADMIN_PORT", "8444"))}</span></footer>'
                 if s else "")
         doc = (f'<!DOCTYPE html><html lang="en"{"" if th == "auto" else f" data-theme={th}"}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-               f'<title>{esc(title)} - Remote Keyfile</title><style>{CSS}</style></head><body>'
+               f'<title>{esc(title)} | {esc(APP_TITLE)}</title><style>{CSS}</style></head><body>'
                f'<header>{nav}</header><main><div class="title"><i>&#9638;</i>{esc(title)}</div>{self.banner(s)}{body}</main>{foot}'
                f'<script nonce="{nonce}">document.querySelectorAll("[data-copy]").forEach(function(b){{b.addEventListener("click",function(){{'
                'var t=document.getElementById(b.dataset.copy);t.select();navigator.clipboard.writeText(t.value);b.textContent="Copied";})});'

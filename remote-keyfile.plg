@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "remote-keyfile">
 <!ENTITY author    "Maxwell Luong">
-<!ENTITY version   "2026.12.04">
+<!ENTITY version   "2026.12.04.1">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
 <!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
 <!ENTITY pkgURL    "https://github.com/maxandcheeses/unraid-remote-keyfile/releases/download/v&version;/&name;-&version;-noarch.txz">
@@ -14,6 +14,11 @@
 
   <CHANGES>
 ###&version;
+- Key server: the web UI is titled Remote Keyfile - for Unraid.
+- README: a step-by-step guide to setting up the key server, and
+  diagrams that read well on GitHub.
+
+###2026.12.04
 - Initial release. At boot, gets this server's array passphrase from a
   Remote Keyfile key server (a Docker image from the same repository,
   run on another machine) over mutual TLS 1.3, so an encrypted array
