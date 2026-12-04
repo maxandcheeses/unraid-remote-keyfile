@@ -7,7 +7,7 @@
 <!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
 <!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
 <!ENTITY pkgURL    "https://github.com/maxandcheeses/unraid-remote-keyfile/releases/download/v&version;/&name;-&version;-noarch.txz">
-<!ENTITY pkgMD5    "6cb65705594e1b520e5e4e575cc805d0">
+<!ENTITY pkgMD5    "8ab4476acf763b64878a16b7e168e834">
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" launch="Settings/RemoteKeyfile" icon="key" min="6.12.0">
