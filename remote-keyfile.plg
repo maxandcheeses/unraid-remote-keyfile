@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "remote-keyfile">
 <!ENTITY author    "Maxwell Luong">
-<!ENTITY version   "2026.12.04.1">
+<!ENTITY version   "2026.12.04.2">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
 <!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
 <!ENTITY pkgURL    "https://github.com/maxandcheeses/unraid-remote-keyfile/releases/download/v&version;/&name;-&version;-noarch.txz">
@@ -14,6 +14,10 @@
 
   <CHANGES>
 ###&version;
+- Key server: the login page is left-aligned, with a narrower label
+  column.
+
+###2026.12.04.1
 - Key server: the web UI is titled Remote Keyfile - for Unraid.
 - README: a step-by-step guide to setting up the key server, and
   diagrams that read well on GitHub.

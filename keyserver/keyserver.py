@@ -1014,7 +1014,7 @@ td.act{text-align:right;white-space:nowrap}td.act>*+*{margin-left:6px}
 textarea{width:100%;max-width:640px;height:15rem;font:12px/1.35 ui-monospace,Menlo,Consolas,monospace;border:1px solid var(--line);
  background:transparent;color:var(--fg);padding:.6rem}
 details summary{cursor:pointer;color:var(--b)}
-.login{max-width:440px;margin:4em auto}
+.login{max-width:440px;margin:2em 0}.login dt{flex:0 0 9.5em}
 footer{background:var(--foot);color:var(--mute);font-size:11px;padding:5px 20px;display:flex;justify-content:space-between;gap:1em;flex-wrap:wrap}
 """
 
