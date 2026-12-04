@@ -34,18 +34,17 @@ With Remote Keyfile, a second machine (the **key server**) hands it over automat
 Unraid server, and only while the disks are still locked.
 
 ```mermaid
-flowchart LR
+flowchart TB
+    subgraph S["🗄️ Key server (another machine)"]
+        E["📦 The passphrase,<br/>locked to the server's key"]
+    end
     subgraph U["🖥️ Your Unraid server"]
         P["Remote Keyfile plugin"]
-        K["🔑 Its own private key<br/>(on the flash drive)"]
+        K["🔑 Its private key<br/>(flash drive)"]
         D[("🔒 Encrypted array")]
     end
-    subgraph S["🗄️ Key server (another machine)"]
-        E["📦 The passphrase,<br/>locked to that key"]
-        W["🌐 Web UI: where you add<br/>servers and passphrases"]
-    end
-    P -- "1. 'It's me, may I have my passphrase?'<br/>(mutual TLS: both sides prove who they are)" --> S
-    S -- "2. the locked passphrase" --> P
+    E -- "2. sends it, still locked" --> P
+    P -- "1. asks, proving who it is" --> E
     K -. "3. unlocks it" .-> P
     P -- "4. opens the disks" --> D
 ```
@@ -103,29 +102,121 @@ flowchart TD
 ### The certificate's life
 
 The certificate expires (after 1 year by default), so the plugin renews it by itself: same key, same
-passphrase, nothing to pair again.
+passphrase, nothing to pair again. Each server's *Renewal setting* is chosen on the key server.
 
 ```mermaid
-flowchart LR
+flowchart TD
     A(["✅ Paired"]) --> B["Daily check<br/>(at a random time)"]
-    B --> C{"Close to<br/>expiry?"}
-    C -- "No" --> B
-    C -- "Yes" --> D{"On the key server,<br/>this server is set to…"}
-    D -- "Automatic" --> E["🔄 Renewed"]
-    D -- "Require approval" --> F["Waits until you press<br/>Renew on the key server"] --> E
+    B --> C{"Last<br/>days?"}
+    C -- "Not yet" --> B
+    C -- "Yes" --> D{"Renewal<br/>setting?"}
+    D -- "Automatic" --> E["🔄 Renewed:<br/>same key and passphrase"]
+    D -- "Require approval" --> F["Waits until you press<br/>Renew on the key server"]
+    F --> E
     E --> B
-    C -- "Missed it:<br/>expired" --> G(["❌ Refused:<br/>pair again"])
+    C -- "Missed: expired" --> G(["❌ Refused: pair again"])
 ```
 
-"Close to expiry" means its last 30 days, or the last third of its lifetime if that's shorter. If renewing
+"Last days" means its last 30 days, or the last third of its lifetime if that's shorter. If renewing
 keeps failing, Unraid notifications warn you 14 and 7 days before, then daily from 3 days before.
+
+## Set up the key server
+
+You need this once, before pairing. It takes about ten minutes.
+
+### 1. Pick a machine
+
+- **Not the Unraid server you want to unlock.** Its Docker lives on its encrypted array, which is still
+  locked at boot. Use another Unraid server, a NAS, a Raspberry Pi (64-bit), a mini PC or a VM: anything
+  that runs Docker.
+- **Always on**, and up before the Unraid servers boot (or within a few minutes: the plugin keeps retrying,
+  5 minutes by default).
+- **A fixed address.** Give it a static IP or a DHCP reservation in your router. The Unraid servers find it
+  by that address, and the address goes into its certificate.
+
+Below, `192.168.1.50` stands for that machine's address: use your own.
+
+### 2. Start the container
+
+Pick one way.
+
+<details open><summary><b>On another Unraid server</b> (Community Applications)</summary>
+
+1. *Apps* tab, search **remote-keyfile-keyserver**, *Install*.
+2. **Server names:** the address the Unraid servers will use to reach it, e.g. `192.168.1.50`. Several are
+   fine, comma-separated (`192.168.1.50,keyserver.lan`). With the default *bridge* network, this is the
+   address of the Unraid server it runs on.
+3. **CA lifetime:** leave 20 years unless you have a reason; it renews itself anyway.
+4. Leave the ports (8443 and 8444) and the data path as they are, and *Apply*.
+
+</details>
+
+<details><summary><b>Docker Compose</b> (any Docker host)</summary>
+
+```bash
+mkdir -p ~/remote-keyfile-keyserver && cd ~/remote-keyfile-keyserver
+curl -fsSLO https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/keyserver/compose.example.yml
+mv compose.example.yml compose.yml
+nano compose.yml          # set SERVER_NAMES to this machine's address
+docker compose up -d
+```
+
+</details>
+
+<details><summary><b>docker run</b></summary>
+
+```bash
+docker run -d --name remote-keyfile-keyserver --restart unless-stopped \
+  -p 8443:8443 -p 8444:8444 \
+  -e SERVER_NAMES=192.168.1.50 \
+  -v /srv/remote-keyfile-keyserver:/data \
+  ghcr.io/maxandcheeses/remote-keyfile-keyserver:latest
+```
+
+</details>
+
+### 3. Check it started, and get the first password
+
+Open the container's log: on Unraid, the *Docker* tab, click the icon, *Logs*; elsewhere,
+`docker logs remote-keyfile-keyserver`. You should see:
+
+```
+creating the CA (ca.pem / ca.key)
+issuing the server certificate for IP:192.168.1.50
+web UI password for this start: XXXX-XXXX-XXXX-XXXX-XXXX  (temporary ...)
+API on port 8443 (TLS 1.3, client certificates); web UI on port 8444 (password); ...
+```
+
+### 4. Log in and set your own password
+
+1. Open `https://192.168.1.50:8444` (note **https**).
+2. Your browser warns that the certificate isn't trusted. That's expected: the key server makes its own.
+   Continue (in Chrome: *Advanced*, *Proceed*).
+3. Log in with the password from the log.
+4. *Settings*, **Admin password**: set your own (10 characters or more). Until you do, a new temporary one
+   is made at every restart.
+
+### 5. Let the Unraid servers in
+
+- The Unraid servers you unlock need to reach **port 8443** (the *API port*).
+- You need **port 8444** (the web UI) from your own computer.
+- With a firewall between them, allow exactly that. To limit it in the key server itself, set
+  `ALLOWED_IPS` (e.g. `192.168.1.0/24`); see [keyserver/README.md](keyserver/README.md#settings-environment).
+
+### 6. Back up its data folder
+
+The data folder (`/mnt/user/appdata/remote-keyfile-keyserver` on Unraid) holds its CA and each server's
+encrypted passphrase. Back it up: without it, every Unraid server has to be paired again. It holds no
+passphrase in plain text.
+
+**Updating:** on Unraid, *Docker* tab, *Check for updates*; with Compose, `docker compose pull && docker
+compose up -d`. The data folder is kept.
+
+Next: [install the plugin and pair](#install).
 
 ## Install
 
-1. **Key server:** in Community Applications on another Unraid server, install **remote-keyfile-keyserver**
-   and set *Server names* to that machine's address. Elsewhere, use Docker Compose:
-   [`keyserver/compose.example.yml`](keyserver/compose.example.yml). Open its web UI (port 8444); the
-   first password is in the container log until you set your own.
+1. **Key server:** set it up on another machine first, as [above](#set-up-the-key-server).
 2. **Plugin:** in Community Applications on the Unraid server to unlock, install **Remote Keyfile**. Or
    under Plugins → Install Plugin, paste
    `https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg`.
