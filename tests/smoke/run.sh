@@ -411,7 +411,7 @@ PW() { docker exec -i -e REMOTE_KEYFILE_DIR=/cfg -e REMOTE_KEYFILE_LOG=/cfg/log 
 expect "page's Renew: waits for approval in the background" "^Not renewed yet: Waiting for approval on the key server \(renewal request [0-9a-f]{4}-[0-9a-f]{4}" "$(PW renew --background 2>&1 || true)"
 # shellcheck disable=SC2016  # expanded inside the container
 is "the page can see the renewal waiting (its waiter's pid)" docker exec "$node" sh -c 'kill -0 "$(cat /tmp/remote-keyfile-renew.pid)"'
-expect "key server lists the renewal request" "^smoke\trenewal\t" "$(K approvals 2>&1)"
+expect "key server lists the renewal request" "^smoke[[:blank:]]renewal[[:blank:]]" "$(K approvals 2>&1)"
 expect "approve the renewal" "collects its renewed certificate" "$(K approve smoke renewal 2>&1)"
 for i in $(seq 40); do docker exec "$node" grep -q 'certificate renewed' /cfg/log && break; sleep 0.25; done
 expect "renewed once approved, in the background" "certificate renewed" "$(docker exec "$node" cat /cfg/log)"
@@ -429,7 +429,7 @@ expect "Renew, renewals need approval: allowed after approval" "after approval: 
 expect "...its own time to collect" "^3$" "$(KS "print(ks.meta('smoke')['renew']['allow'])")"
 expect "...check: due, asks first" "asks for approval first" "$(P check-server 2>&1)"
 expect "...its plugin's request waits" "^Not renewed yet: Waiting for approval" "$(PW renew --background 2>&1 || true)"
-expect "...listed for approval" "^smoke\trenewal\t" "$(K approvals 2>&1)"
+expect "...listed for approval" "^smoke[[:blank:]]renewal[[:blank:]]" "$(K approvals 2>&1)"
 K approve smoke renewal >/dev/null 2>&1
 for i in $(seq 40); do docker exec "$node" grep -q 'certificate renewed' /cfg/log && break; sleep 0.25; done
 expect "...approved: renewed" "certificate renewed" "$(docker exec "$node" cat /cfg/log)"
