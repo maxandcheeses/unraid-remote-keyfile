@@ -32,7 +32,47 @@ by copy and paste, or by a pairing code.
 
 ## Endpoints (one HTTPS port, default 8443, TLS 1.3 only)
 
-### `GET /v1/passphrase`
+### Requests: `POST /v1/requests`, then `GET /v1/requests/<token>`
+
+How a client gets its passphrase (`kind=unlock`) or a renewed certificate (`kind=renew`). Both work the same way:
+the client asks once, the key server gives it an address, and the client polls that address until it gets an
+answer. Both calls use mutual TLS, like every endpoint below; the client is the certificate it presents (its
+serial), so no id of its own is needed.
+
+**`POST /v1/requests`**, form field `kind=unlock|renew`:
+- Revokes every open request of that kind from this client (waiting, or approved but not collected): polling
+  one of those now answers 410 `replaced by a newer request`. A key server that posted it in a chat marks it
+  there too.
+- Makes a new request with a random token and answers **201** `{"poll": "/v1/requests/<token>", "request":
+  "a1b2-c3d4", "state": "waiting"|"approved", "expires_in", "since", "retry_after"}`. `request` is the short name
+  the key server shows next to the request, for the person approving it. A request that needs no approval
+  starts `approved`.
+- A renewal that isn't due yet answers **404** `not due yet` (see `POST /v1/renew` for when one is due).
+
+**`GET /v1/requests/<token>`**: only the client that made the request may poll it. For an unlock request, it also
+has to come from the address that made it.
+
+| Answer | Meaning |
+|---|---|
+| 202, `application/json` | `{"state": "waiting", "expires_in", "retry_after"}`: waiting for approval, ask again after `retry_after` seconds |
+| 200, `application/octet-stream` | unlock: the encrypted passphrase (as `/v1/passphrase`), with `X-Remote-Keyfile-Approved` naming who approved it, if someone did |
+| 200, `application/x-pem-file` | renew: the new certificate (as `/v1/renew`) |
+| 403 | `denied ...` (`renewal denied ...` for a renewal) |
+| 410 | `replaced by a newer request`, `expired` (nobody approved it within `expires_in`), or `approval ran out before it was collected` |
+| 404 | no such request (unknown token, or not this client's) |
+
+Each kind has its own wait for approval, set on the key server (by default 30 minutes for unlock, 240 for a
+renewal). `expires_in` always says what is left, and the client keeps polling exactly that long; `retry_after` says
+how many seconds to wait between polls: set per kind on the key server (10 by default, 1 to 600); the plugin
+accepts 1 to 600, else uses its own 10. A 200, 403, 410
+or 404 ends the request: the next fetch makes a new one. Polls of a live token don't count against the rate
+limit. `GET /v1/check` reports `"requests": 1` on key servers that have this; older ones answer 404 or 405 to
+the POST, and the client then uses the calls below.
+
+### `GET /v1/passphrase` (deprecated)
+
+Kept for plugins older than the request API, and to be removed in a later release. The key server handles it as
+a request (create, then poll) keyed by the client's address.
 
 The client presents its certificate and checks the server against `ca.pem`.
 
@@ -63,14 +103,26 @@ time, also while its array is unlocked; the plugin's Test button uses it.
 | 409 | no passphrase stored, or it does not match this certificate's key |
 | 429 | rate limit (shared with `/v1/passphrase`) |
 
-### `POST /v1/renew`
+### `POST /v1/renew` (deprecated)
+
+Kept for plugins older than the request API (`kind=renew` above follows the same rules), and to be removed in a
+later release.
 
 Mutual TLS, like `/v1/passphrase`, with a certificate that has not expired (an expired one fails the handshake:
-the client must pair again). Answers when either
+the client must pair again). Answers with a certificate when either
 - the client renews automatically (the default; `keyserver auto-renew NAME on|off`) and its certificate is in
   its last 30 days (at most a third of its lifetime), or
-- the administrator allowed a renewal (web UI *Renew*, or `keyserver renew NAME`; open for 7 days): early, or
-  for a client whose renewals need approval.
+- the administrator allowed a renewal (web UI *Renew*, or `keyserver renew NAME`; open for the days chosen, 7 by
+  default), early, for a
+  client that renews automatically, or
+- the client's renewals need approval, it is in those last days (or the administrator allowed one with *Renew*),
+  and someone approved its request.
+
+For a client whose renewals need approval, asking in its last days, or after *Renew*, makes a renewal request (posted in its chats
+too, like an unlock request) and answers 202 with `{"approval": "waiting", "expires_in", "request", "since"}`.
+The client asks again every few seconds (not counted by the rate limit while its request waits) until it gets the
+certificate, 403 (denied) or 410 (nobody approved it within `expires_in`); each of those is said once, and the next
+ask starts a new request. One request per client: no request id is needed.
 
 The server signs a new certificate for the
 **public key in the presented certificate**, with a new serial and expiry: the passphrase is encrypted to that
@@ -81,10 +133,13 @@ so a lost answer can be collected again with the old certificate.
 | Answer | Meaning |
 |---|---|
 | 200, `application/x-pem-file` | the new certificate |
-| 403 | no certificate, or one whose serial the server no longer holds |
-| 404 | not due yet, or this client's renewals need approval (the body says which) |
+| 202, `application/json` | waiting for approval: ask again |
+| 403 | no certificate, or one whose serial the server no longer holds; or `renewal denied ...`: the request was denied |
+| 404 | not due yet |
+| 410 | the renewal request expired: nobody approved it in time |
 
-`GET /v1/check` reports `"renewal": true` while one is waiting.
+`GET /v1/check` reports `"renewal": true` while one can be collected or asked for, and `"renewal_needs_approval":
+true` when asking makes a request.
 
 ### `POST /v1/pair`
 

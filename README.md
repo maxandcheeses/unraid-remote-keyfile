@@ -111,13 +111,15 @@ flowchart TD
     C -- "Not yet" --> B
     C -- "Yes" --> D{"Renewal<br/>setting?"}
     D -- "Automatic" --> E["🔄 Renewed:<br/>same key and passphrase"]
-    D -- "Require approval" --> F["Waits until you press<br/>Renew on the key server"]
+    D -- "After approval" --> F["Asks, and waits for Approve<br/>(key server page or a chat)"]
     F --> E
     E --> B
     C -- "Missed: expired" --> G(["❌ Refused: pair again"])
 ```
 
-"Last days" means its last 30 days, or the last third of its lifetime if that's shorter. If renewing
+"Last days" means its last 30 days, or the last third of its lifetime if that's shorter. With *After approval*,
+the plugin keeps asking for as long as the server's *Wait for approval* (30 minutes by default); if nobody
+approves, it asks again at the next daily check. *Renew* on the key server allows a renewal at any time. If renewing
 keeps failing, Unraid notifications warn you 14 and 7 days before, then daily from 3 days before.
 
 ## Set up the key server
@@ -254,17 +256,29 @@ step only starts a detached background worker and returns at once. The worker th
 6. Deletes the keyfile **the moment the array has started** (all disks unlocked and mounted), or a set
    number of minutes (default 5) after it arrived if the array doesn't start.
 
+**Unlock approval** (off by default, set per server on the key server): the key server then holds each
+request until someone presses **Approve** there. The worker keeps asking every 10 seconds, for as long as
+the key server says its request waits (30 minutes by default; set there, also per server), and sends a
+*Waiting for approval* notification. **Deny**, or nobody answering in time, ends it like a failure. Approval covers one fetch, within 10 minutes. A newer request
+from the same server revokes the open one. Requests can also be posted in **Discord**, **Slack** or **Telegram**,
+in a channel per server, with Approve and Deny buttons (see the key server's README). It makes a stolen flash drive useless on its own, at
+the cost of an unattended start after a power cut.
+
 Failures (key server unreachable, certificate refused, wrong passphrase, array not started) send an Unraid
 notification; then the array waits for the passphrase as usual. In safe mode no plugins load.
 
-**Notifications** go through Unraid's own system. Under *Notifications* on the plugin page, tick the
-channels for each kind:
+**Notifications** go through Unraid's own system. Under *Notifications* on the plugin page, each one has its
+own row: tick the channels it goes to (or none to turn it off; the box at the top of a column ticks or unticks
+the whole column), and choose its importance in Unraid: *Alert*, *Warning* or *Notice*. The defaults:
 
-| Kind | Default | Importance |
+| Notification | Default | Importance |
 |---|---|---|
-| Failures: no passphrase, wrong passphrase, array not started, certificate expired | browser, email, agents | alert |
-| Certificate expiring and not renewed yet | browser, email | warning |
-| Successes: array unlocked, certificate renewed | none | normal |
+| Waiting for approval (the key server holds the passphrase until it's approved) | browser, email | warning |
+| Not approved; key server unreachable; passphrase not received or not fetched; wrong passphrase; array not started | browser, email, agents | alert |
+| Array started | none | normal |
+| Certificate expiring (not renewed yet) | browser, email | warning |
+| Certificate expired | browser, email, agents | alert |
+| Certificate renewed | none | normal |
 
 *Browser* is the popup and the list under the bell. *Email* and *agents* (Discord, Pushover, Telegram and
 others) are delivered as set up under Settings → Notifications; the page warns if a ticked one isn't set up.
@@ -276,7 +290,8 @@ the plugin renews it itself. A daily job (at a random time) renews it in its las
 lifetime), for the same key, so the passphrase keeps working and nothing is paired again. An Unraid
 notification warns if that keeps failing (14 and 7 days before, then daily from 3), and when it has expired;
 then the server has to pair again. On the key server, a server can be set to need approval for each
-renewal, and **Renew** allows one early.
+renewal: in its last days the plugin asks, the request shows on the key server's page (and in Discord, Slack or
+Telegram, if set up), and the plugin keeps asking until it is approved (240 minutes by default). **Renew** allows one at any time.
 
 **CA rollover:** the key server's CA (20 years by default) is replaced on its own before it expires. The
 daily job collects the new CA and the key server switches once every server has it. Nothing to do, unless a
@@ -295,7 +310,11 @@ server is offline for the whole rollover (years); then it has to pair again.
   and logs it.
 - **Whoever has an Unraid flash drive holds that server's certificate**, so they could fetch its passphrase.
   If a drive is lost, remove that server on the key server. Keep the key server on a network the flash
-  drive's thief can't reach (for example `ALLOWED_IPS`, or a separate network).
+  drive's thief can't reach (for example `ALLOWED_IPS`, or a separate network). Turn on **unlock approval**
+  for a server to make its flash drive useless on its own: every fetch then waits for you on the key server.
+- **The private key stays out of Unraid Connect's flash backup.** The plugin puts a `.gitignore` in its
+  folder that leaves out `client.pem`; the settings and the CA are still backed up. After restoring a flash
+  backup, pair that server again (*Re-pair*).
 - Until you set your own web UI password, the key server's temporary one is printed in its container log
   (an accepted trade-off for an easy first login). Set your own right after installing.
 
@@ -313,6 +332,7 @@ pair-confirm CODE | re-pair | renew | install-bundle FILE | unpair`
 | `/boot/config/plugins/remote-keyfile/remote-keyfile.cfg` | settings |
 | `/boot/config/plugins/remote-keyfile/client.pem`, `ca.pem` | this server's certificate + private key, and the key server's CA(s) |
 | `/boot/config/plugins/remote-keyfile/remote-keyfile.cron` | the daily renewal job |
+| `/boot/config/plugins/remote-keyfile/.gitignore` | keeps `client.pem` out of Unraid Connect's flash backup |
 | `/var/log/remote-keyfile.log` | log (RAM); also syslog tag `remote-keyfile` |
 | `/root/keyfile` | the passphrase, only while the array is being started |
 

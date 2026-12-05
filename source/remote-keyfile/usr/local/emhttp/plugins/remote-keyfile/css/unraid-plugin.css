@@ -1,0 +1,205 @@
+/* Unraid plugin stylesheet: the shared look for plugin pages under Settings (cards, settings sections, the job editor,
+ * menus, dialogs, tooltips, status pills and bars).
+ *
+ * Copied unchanged from the Unraid plugin style guide (2026-12-04, with confirmBox's Y / N keys opt-in), with its
+ * placeholders renamed: #my-plugin -> #remote-keyfile, mp- -> rk-, MyPluginUI -> RemoteKeyfileUI.
+ * Don't edit it here: change the guide's copy and copy it again (plugin-specific rules go in RemoteKeyfile.page).
+ *
+ * Rules (docs/02-tokens.md): no theme colours of our own for text or backgrounds. Neutral greys are rgba(128,128,128,a),
+ * so the same rule works on the white, black, azure and gray themes. Accents come from the small palette below.
+ * Every dropdown gets 22px of right padding (Unraid draws the arrow over the text otherwise).
+ */
+
+/* ------------------------------------------------------------------ page */
+/* On a very wide screen the page stops growing and stays centred. Fixed layers (dialogs, menus) are unaffected. */
+#remote-keyfile { max-width: 1500px; margin-left: auto; margin-right: auto; }
+#remote-keyfile dl { margin: 0.4em 0; }
+#remote-keyfile dl > dd { min-width: 0; }   /* a wide field wraps instead of pushing past the page */
+
+/* ------------------------------------------------------------------ sections and text */
+#remote-keyfile .rk-section { margin-top: 1.5em; padding-top: 0.5em; border-top: 1px solid rgba(128,128,128,0.3); font-weight: bold; }
+#remote-keyfile .rk-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5em 2em; }
+#remote-keyfile .rk-head .rk-grow { flex: 1; }
+#remote-keyfile .rk-head input[type=button] { margin: 0; font-weight: normal; }
+/* A heading that folds a block away (Settings), remembered in localStorage. */
+#remote-keyfile .rk-coll { cursor: pointer; user-select: none; }
+#remote-keyfile .rk-coll .rk-chev { display: inline-block; width: 1em; font-size: 0.85em; transition: transform 0.15s; }
+#remote-keyfile .rk-coll[aria-expanded="true"] .rk-chev { transform: rotate(90deg); }
+#remote-keyfile .rk-setbody > .rk-section:first-child { border-top: 0; margin-top: 0.4em; }
+#remote-keyfile .rk-intro { margin: 0.4em 0 0.8em; color: #888; font-size: 0.9em; max-width: 60em; }
+#remote-keyfile .rk-sub { color: #888; font-size: 0.9em; }
+#remote-keyfile .rk-label { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.04em; color: #888; margin-bottom: 4px; }
+#remote-keyfile .rk-path { font-family: monospace; font-size: 0.95em; }
+#remote-keyfile .rk-ok { color: #3c3; } #remote-keyfile .rk-warn { color: #e0a000; } #remote-keyfile .rk-bad { color: #e05d44; }
+#remote-keyfile div.rk-warn { margin: 0 0 0.8em; padding: 8px 12px; border-left: 3px solid #e0a000; background: rgba(224,160,0,0.1); }
+#remote-keyfile pre { white-space: pre-wrap; font-family: monospace; font-size: 0.9em; max-height: 26em; overflow: auto;
+                 background: rgba(128,128,128,0.08); padding: 0.6em; border-radius: 4px; margin: 0.4em 0; }
+
+/* ------------------------------------------------------------------ form rows (Unraid's dl grid: label | field) */
+#remote-keyfile dd .rk-help { display: block; color: #888; font-size: 0.9em; margin: 3px 0 0; }
+#remote-keyfile dd .rk-help:empty { display: none; }
+#remote-keyfile dd .rk-ferr { display: block; color: #e05d44; font-size: 0.9em; margin: 3px 0 0; }
+#remote-keyfile .rk-invalid { border-color: #e05d44 !important; box-shadow: 0 1px 0 #e05d44 !important; }
+#remote-keyfile input.rk-wide, #remote-keyfile textarea.rk-wide { width: 340px; max-width: 100%; }
+#remote-keyfile select { width: auto; min-width: 0; align-self: flex-start; }
+#remote-keyfile select:not([multiple]) { padding-right: 22px !important; }   /* room for Unraid's arrow */
+#remote-keyfile .rk-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#remote-keyfile .rk-row input, #remote-keyfile .rk-row select { margin: 0; width: auto; }
+#remote-keyfile .rk-row input[type=number] { width: 7em; }
+#remote-keyfile .rk-row label { margin: 0; }
+#remote-keyfile .rk-checks { display: inline-flex; flex-wrap: wrap; gap: 4px 16px; margin-right: 1em; }
+#remote-keyfile .rk-checks label { margin: 0; display: inline-flex; align-items: center; gap: 4px; }
+#remote-keyfile .rk-radios { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; margin: 0.4em 0; }
+#remote-keyfile .rk-radios label { margin: 0; display: inline-flex; align-items: center; gap: 5px; }
+#remote-keyfile .rk-useglobal { display: block; margin: 0 0 4px; }   /* "Use the global ..." above the fields it locks */
+#remote-keyfile .rk-off { opacity: 0.4; }
+#remote-keyfile details.rk-adv { margin: 0.8em 0 0.4em; }
+#remote-keyfile details.rk-adv > summary { cursor: pointer; font-weight: bold; padding: 4px 0; }
+/* Unraid's folder picker (jquery.filetree) is positioned where it falls: a block wrapper puts it under the box. */
+#remote-keyfile .rk-pathbox { display: block; position: relative; }   /* the folder tree opens under its box, even in a table cell */
+#remote-keyfile .rk-scrollx .rk-pathbox .fileTree { position: static; }   /* a scrolling box would clip it: open in the flow */
+#remote-keyfile .rk-pathbox .fileTree { width: 340px; max-width: 90vw; max-height: 300px; overflow-y: auto; box-sizing: border-box;
+                                   box-shadow: 0 4px 16px rgba(0,0,0,0.25); }
+
+/* ------------------------------------------------------------------ buttons */
+#remote-keyfile .rk-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#remote-keyfile .rk-buttons input[type=button] { width: auto; min-width: 8em; margin: 0; }
+#remote-keyfile .rk-nbtns input { margin: 0 8px 0 0; }   /* a settings section's Apply / Reset */
+#remote-keyfile .rk-link { background: none; border: 0; padding: 0; margin: 0; min-width: 0; color: #3c8dbc; cursor: pointer;
+                      font: inherit; letter-spacing: 0; text-transform: none; box-shadow: none; text-decoration: underline; }
+/* Icon button: no border, a grey hover. */
+#remote-keyfile .rk-ib { display: inline-flex; align-items: center; justify-content: center; gap: 3px; box-sizing: border-box; height: 32px; min-width: 32px;
+                    margin: 0; padding: 0 7px; border: 0; border-radius: 4px; background: none; color: inherit; box-shadow: none;
+                    font: inherit; font-size: 15px; letter-spacing: 0; text-transform: none; cursor: pointer; opacity: 0.85; }
+#remote-keyfile .rk-ib:hover:not(:disabled) { background: rgba(128,128,128,0.18); opacity: 1; }
+#remote-keyfile .rk-ib:disabled { opacity: 0.3; cursor: default; }
+#remote-keyfile .rk-ib.rk-on { color: #e0a000; opacity: 1; }
+#remote-keyfile .rk-ib.rk-danger:hover:not(:disabled) { color: #e05d44; }
+
+/* ------------------------------------------------------------------ cards */
+#remote-keyfile .rk-card { border: 1px solid rgba(128,128,128,0.3); border-radius: 6px; margin: 0 0 12px; }
+#remote-keyfile .rk-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px;
+                           border-bottom: 1px solid rgba(128,128,128,0.2); background: rgba(128,128,128,0.06); border-radius: 6px 6px 0 0; }
+#remote-keyfile .rk-card-title { flex: 1; min-width: 10em; display: flex; align-items: center; gap: 8px; font-size: 1.05em; }
+#remote-keyfile .rk-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#remote-keyfile .rk-actions input[type=button] { margin: 0; min-width: 0; padding: 4px 12px; }
+#remote-keyfile .rk-kebab { margin: 0; min-width: 0; padding: 4px 8px; border: 0; background: none; box-shadow: none; color: inherit;
+                       font-size: 1.1em; line-height: 1; cursor: pointer; border-radius: 4px; }
+#remote-keyfile .rk-kebab:hover, #remote-keyfile .rk-kebab:focus { background: rgba(128,128,128,0.18); outline: none; }
+#remote-keyfile .rk-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); }
+#remote-keyfile .rk-cell { padding: 8px 12px; min-width: 0; overflow-wrap: anywhere; }
+#remote-keyfile .rk-cell + .rk-cell { border-left: 1px solid rgba(128,128,128,0.15); }
+#remote-keyfile .rk-cell > div { margin: 1px 0; }
+#remote-keyfile .rk-problem { padding: 6px 12px; border-top: 1px solid rgba(128,128,128,0.15); }
+/* Drag to reorder, by the grip. */
+#remote-keyfile .rk-grip { cursor: grab; color: #888; padding: 2px 4px; margin: -2px 0 -2px -4px; border-radius: 3px; touch-action: none; }
+#remote-keyfile .rk-grip:hover, #remote-keyfile .rk-grip:focus { color: inherit; background: rgba(128,128,128,0.18); outline: none; }
+#remote-keyfile .rk-grip.rk-hidden { visibility: hidden; }
+#remote-keyfile .rk-card.rk-dragging { position: relative; z-index: 5; box-shadow: 0 8px 28px rgba(0,0,0,0.35); opacity: 0.95; }
+#remote-keyfile .rk-card.rk-dragging .rk-grip { cursor: grabbing; }
+@media (max-width: 1100px) {
+  #remote-keyfile .rk-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  #remote-keyfile .rk-cell:nth-child(3) { border-left: 0; }
+  #remote-keyfile .rk-cell:nth-child(n+3) { border-top: 1px solid rgba(128,128,128,0.15); }
+}
+@media (max-width: 640px) {
+  #remote-keyfile .rk-grid { grid-template-columns: minmax(0,1fr); }
+  #remote-keyfile .rk-cell + .rk-cell { border-left: 0; border-top: 1px solid rgba(128,128,128,0.15); }
+}
+
+/* ------------------------------------------------------------------ status */
+#remote-keyfile .rk-pill { font-size: 0.75em; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; font-weight: normal; white-space: nowrap; }
+#remote-keyfile .rk-bar { position: relative; height: 8px; margin: 4px 0 2px; border-radius: 4px; background: rgba(128,128,128,0.25); overflow: hidden; }
+#remote-keyfile .rk-bar > div { height: 100%; background: #3c9; transition: width 0.5s; }
+#remote-keyfile .rk-bar > div.rk-near { background: #e0a000; }
+#remote-keyfile .rk-bar > div.rk-over { background: #e05d44; }
+#remote-keyfile .rk-bar > span { position: absolute; top: 0; bottom: 0; width: 2px; background: currentColor; opacity: 0.7; }   /* a threshold mark */
+
+/* ------------------------------------------------------------------ editor (attached under the card it edits) */
+#remote-keyfile .rk-editor { display: none; border: 1px solid rgba(128,128,128,0.3); border-radius: 6px; padding: 0 12px 8px; margin: 8px 0 12px; }
+#remote-keyfile .rk-editor .rk-section { border-top: 0; margin-top: 0.8em; }
+#remote-keyfile .rk-editor .rk-section ~ .rk-section { border-top: 1px solid rgba(128,128,128,0.2); }
+#remote-keyfile .rk-card.rk-editing { scroll-margin-top: 90px; margin-bottom: 0; border-color: #e68a00; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+#remote-keyfile .rk-editor.rk-attached { margin-top: 0; border-color: #e68a00; border-top: 1px dashed rgba(128,128,128,0.35);
+                                    border-top-left-radius: 0; border-top-right-radius: 0; background: rgba(128,128,128,0.03); }
+
+/* ------------------------------------------------------------------ compact tables (inside a field column) */
+#remote-keyfile .rk-table { width: auto; border-collapse: collapse; margin: 0.4em 0; }
+#remote-keyfile .rk-table th, #remote-keyfile .rk-table td { padding: 3px 14px 3px 0; text-align: left; font-weight: normal; border: 0; background: none; vertical-align: middle; }
+#remote-keyfile .rk-table th { color: #888; font-size: 0.9em; }
+#remote-keyfile .rk-table td.rk-c, #remote-keyfile .rk-table th.rk-c { text-align: center; }
+#remote-keyfile .rk-table tr.rk-grp td { font-weight: bold; padding-top: 0.7em; }
+/* Unraid's theme sets white-space: nowrap on table cells: long text (a file name) needs a wrapper to wrap. */
+#remote-keyfile .rk-table tr.rk-tool td { border-top: 1px dashed rgba(128,128,128,0.4); padding-top: 6px; }   /* a catch-all or tool row, set apart at the bottom */
+#remote-keyfile .rk-table .rk-wrap { display: inline-block; max-width: 17em; white-space: normal; overflow-wrap: anywhere; }
+#remote-keyfile .rk-table input[type=button] { margin: 0; padding: 2px 10px; min-width: 0; font-size: 0.85em; }
+#remote-keyfile .rk-table input[type=text] { margin: 0; }
+#remote-keyfile .rk-scrollx { min-width: 0; max-width: 100%; overflow-x: auto; }
+
+/* ------------------------------------------------------------------ tooltip (the page's own: the browser's is slow) */
+#remote-keyfile .rk-tipbox { position: fixed; z-index: 9005; max-width: 380px; padding: 8px 10px; border-radius: 4px; display: none;
+                        background: #222; color: #eee; font-size: 12px; font-weight: normal; line-height: 1.45; white-space: pre-line;
+                        box-shadow: 0 4px 16px rgba(0,0,0,0.4); pointer-events: none; text-align: left; }
+#remote-keyfile [data-tip] { cursor: help; text-decoration: underline dotted rgba(128,128,128,0.6); text-underline-offset: 3px; }
+#remote-keyfile button[data-tip], #remote-keyfile .rk-menu [data-tip] { text-decoration: none; }
+
+/* ------------------------------------------------------------------ menus (kebab and right-click) */
+#remote-keyfile .rk-menu { position: fixed; z-index: 9004; min-width: 190px; padding: 4px 0; border-radius: 5px; display: none;
+                      background: var(--background-color, #f2f2f2); border: 1px solid rgba(128,128,128,0.35); box-shadow: 0 6px 24px rgba(0,0,0,0.35); }
+#remote-keyfile .rk-menu.open { display: block; }
+#remote-keyfile .rk-menu button { display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box; margin: 0; padding: 6px 14px;
+                             min-width: 0; border: 0; border-radius: 0; background: none; color: inherit; box-shadow: none; text-align: left;
+                             font: inherit; font-size: 0.95em; letter-spacing: 0; text-transform: none; cursor: pointer; white-space: nowrap; }
+#remote-keyfile .rk-menu button i { width: 1.1em; text-align: center; opacity: 0.8; }
+#remote-keyfile .rk-menu button:hover:not(.rk-off):not([disabled]),
+#remote-keyfile .rk-menu button:focus:not(.rk-off):not([disabled]) { background: rgba(128,128,128,0.18); outline: none; }
+#remote-keyfile .rk-menu button.rk-off, #remote-keyfile .rk-menu button[disabled] { opacity: 0.4; cursor: default; }
+#remote-keyfile .rk-menu button.rk-danger:hover:not(.rk-off):not([disabled]),
+#remote-keyfile .rk-menu button.rk-danger:focus:not(.rk-off):not([disabled]) { color: #e05d44; }
+#remote-keyfile .rk-menu .rk-menu-head { padding: 4px 14px 6px; font-size: 0.85em; color: #888; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#remote-keyfile .rk-menu hr { margin: 4px 0; border: 0; border-top: 1px solid rgba(128,128,128,0.25); }
+
+/* ------------------------------------------------------------------ dialogs */
+#remote-keyfile .rk-modal { position: fixed; inset: 0; z-index: 9000; background: rgba(0,0,0,0.55); display: none; align-items: center; justify-content: center; }
+#remote-keyfile .rk-modal.open { display: flex; }
+#remote-keyfile .rk-dialog { width: min(1000px, 94vw); max-height: 88vh; display: flex; flex-direction: column; border-radius: 6px;
+                        box-shadow: 0 10px 40px rgba(0,0,0,0.5); border: 1px solid rgba(128,128,128,0.35); background: var(--background-color, #f2f2f2); }
+#remote-keyfile .rk-dlg-head { display: flex; align-items: center; gap: 1em; padding: 12px 16px; border-bottom: 1px solid rgba(128,128,128,0.3); }
+#remote-keyfile .rk-dlg-head h3 { margin: 0; font-size: 1.15em; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#remote-keyfile .rk-dlg-x { cursor: pointer; font-size: 1.4em; opacity: 0.7; background: none; border: 0; color: inherit; padding: 0 4px; min-width: 0; margin: 0; box-shadow: none; }
+#remote-keyfile .rk-dlg-x:hover { opacity: 1; }
+#remote-keyfile .rk-dlg-tools { padding: 8px 16px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; border-bottom: 1px solid rgba(128,128,128,0.2); }
+#remote-keyfile .rk-dlg-tools input[type=button] { margin: 0; padding: 4px 10px; min-width: 0; }
+#remote-keyfile .rk-dlg-tools select { margin: 0; padding: 3px 22px 3px 6px; }
+#remote-keyfile .rk-dlg-body { overflow: auto; padding: 6px 16px; flex: 1; min-height: 14em; }
+#remote-keyfile .rk-dlg-foot { padding: 10px 16px; border-top: 1px solid rgba(128,128,128,0.3); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#remote-keyfile .rk-dlg-foot .rk-grow { flex: 1; min-width: 14em; }
+#remote-keyfile .rk-dlg-foot input[type=button] { margin: 0; }
+
+/* ------------------------------------------------------------------ tree / list rows (a dialog's body) */
+#remote-keyfile ul.rk-tree { list-style: none; margin: 0; padding-left: 1.4em; }
+#remote-keyfile .rk-dlg-body > ul.rk-tree { padding-left: 0; }
+#remote-keyfile ul.rk-tree li { margin: 0; }
+#remote-keyfile .rk-node { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 3px; white-space: nowrap; }
+#remote-keyfile .rk-node:hover { background: rgba(128,128,128,0.12); }
+#remote-keyfile .rk-node input[type=checkbox] { margin: 0; flex-shrink: 0; }
+#remote-keyfile .rk-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#remote-keyfile .rk-meta { color: #888; font-size: 0.88em; margin-left: auto; padding-left: 1.5em; flex-shrink: 0; }
+#remote-keyfile .rk-num { display: inline-block; min-width: 6em; text-align: right; font-variant-numeric: tabular-nums; }
+#remote-keyfile .rk-icon.fa-folder, #remote-keyfile .rk-icon.fa-folder-open { color: #e0a000; }
+#remote-keyfile .rk-node.rk-menu-on { background: rgba(60,141,188,0.18); }   /* the row a menu is open for */
+
+/* ------------------------------------------------------------------ phones and touch */
+@media (max-width: 640px) {
+  #remote-keyfile .rk-dialog { width: 100vw; height: 100vh; height: 100dvh; max-height: none; border-radius: 0; border: 0; }
+  #remote-keyfile .rk-dlg-head { padding: 10px 12px; }
+  #remote-keyfile .rk-dlg-tools { padding: 6px 12px; gap: 6px 8px; }
+  #remote-keyfile .rk-dlg-body { padding: 4px 8px; }
+  #remote-keyfile .rk-dlg-foot { padding: 8px 12px; }
+  #remote-keyfile .rk-dlg-foot .rk-grow { flex-basis: 100%; min-width: 0; }
+  #remote-keyfile .rk-dlg-foot > input[type=button] { flex: 1 1 40%; padding: 6px 4px; font-size: 0.8em; }
+}
+/* No hover on touch screens: what hover reveals is always shown, and menu rows are bigger to tap. */
+@media (hover: none) {
+  #remote-keyfile .rk-menu button { padding: 10px 16px; }
+}

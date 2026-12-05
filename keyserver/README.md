@@ -9,7 +9,7 @@ library and the `openssl` CLI only.
 <details><summary>More screenshots</summary>
 
 ![Renew with a different length](../docs/screenshots/keyserver-renew.png)
-![Settings: admin password and the certificate authority](../docs/screenshots/keyserver-settings.png)
+![Settings, folded open at the bottom of the page: admin password and the certificate authority](../docs/screenshots/keyserver-settings.png)
 
 </details>
 
@@ -42,7 +42,8 @@ library and the `openssl` CLI only.
 
 Keep in mind: whoever has an Unraid flash drive holds that server's client certificate, so they could ask
 for its encrypted passphrase and decrypt it. The plugin only asks while the array is locked, but the key
-server can't check that. If a drive is lost, remove that server on the key server.
+server can't check that. If a drive is lost, remove that server on the key server. Or turn on **unlock
+approval** for it (below): then nothing is sent until you approve that request.
 
 ## Run it
 
@@ -90,6 +91,12 @@ docker exec -it remote-keyfile-keyserver keyserver add tower --bundle > tower.bu
 docker exec -it remote-keyfile-keyserver keyserver add tower --code XXXX-XXXX-XXXX-XXXX --replace   # new passphrase (pair again)
 docker exec remote-keyfile-keyserver keyserver renew tower                 # allow a renewal now, same length (no re-pairing)
 docker exec remote-keyfile-keyserver keyserver auto-renew tower off       # renewals need approval (on: automatic)
+docker exec remote-keyfile-keyserver keyserver approval tower on          # each unlock needs approval (off: automatic)
+docker exec remote-keyfile-keyserver keyserver approval-wait unlock 60    # how long passphrase requests wait (default 30 min)
+docker exec remote-keyfile-keyserver keyserver approval-wait renewal 600  # how long renewal requests wait (default 240 min)
+docker exec remote-keyfile-keyserver keyserver approval-wait tower unlock 120   # one server's own wait (default: the above)
+docker exec remote-keyfile-keyserver keyserver poll-every renewal 60     # how often a waiting plugin asks again (default 10 s)
+docker exec remote-keyfile-keyserver keyserver approvals                  # requests waiting; then approve NAME / deny NAME
 docker exec remote-keyfile-keyserver keyserver ca-rollover                # start a CA rollover now (normally automatic)
 docker exec -it remote-keyfile-keyserver keyserver add tower --expires 2y # certificate expiry: 1y (default), 2y, 18m, 90d...
 ```
@@ -97,27 +104,113 @@ docker exec -it remote-keyfile-keyserver keyserver add tower --expires 2y # cert
 **Certificates expire** (1 year by default) and an expired one gets nothing, so they renew themselves: each
 plugin checks daily and renews in the last 30 days, with the key it already has (same passphrase, no
 re-pairing; the old certificate works until the new one is used). The Servers table shows each one's state.
-- *Renew* (or `keyserver renew tower`) allows a renewal now, as long as its current certificate: earlier than
-  that, or for a server whose renewals need approval. The ▾ beside it (or `--expires 2y`) picks a different
-  length. Its plugin collects it within 7 days (daily, or *Renew certificate*).
-- *Require approval* / *Make automatic* (or `keyserver auto-renew tower off|on`) chooses between the two.
+- *Renew* (or `keyserver renew tower`) allows a renewal now, earlier than its last days, as long as its current
+  certificate. The ▾ beside it (or `--expires 2y`) picks a different length. Its plugin collects it within the time
+  allowed (daily, or *Renew certificate*): *Custom…* in that menu (or `--allow 3`) sets it per renewal, Global
+  settings, *Approval* (or `keyserver renew-allow 14`) the default, 7 days to start with, 1 to 30. An approved
+  renewal request gets the same time. For a server whose renewals need approval, Renew only makes it due: its plugin's
+  request still waits for Approve (in the places set for renewals), the approved certificate has the length Renew
+  chose, and Deny withdraws the renewal.
+- *Renewal* in the server's settings (or `keyserver auto-renew tower off|on`): *Automatically*, or *Only after
+  approval*: then in its last days the plugin asks, the request waits under *Waiting for approval* (and in
+  Discord, Slack or Telegram, if ticked, with Approve and Deny buttons) for the renewal's *Wait for approval*, and the plugin
+  keeps asking until it is approved (or `keyserver approve tower renewal`). Not approved in time: it asks
+  again the next day.
 - Once a certificate has expired, that server has to pair again (*New passphrase*, then *Re-pair*).
 
-**The CA rolls over on its own.** The CA lasts 20 years (Settings, *Lifetime of new CAs*, 2 to 50; or
+**Each server's settings** are under *Server settings…* in its ⋮ menu, which opens a fold on its card, in
+sections:
+- *Unlock* and *Renewal*: each automatically, or only after approval. When after approval, each has its own
+  *Approve in* (this web page, Discord, Slack, Telegram: any of them, at least one) and its own *Wait for approval*
+  (unlock 30 minutes and renewal 240 to start with; the defaults are under Global settings, *Approval*).
+- One section per chat ticked by either: its channel, who can approve, and optionally *Renewal requests* in a
+  different channel (with its own approvers).
+- *Messages*: when to delete the bots' messages.
+
+Settings for the whole key server are in the *Global settings* tab, next to *Unraid servers* at the top of the page.
+
+**History:** each server keeps its own record on the key server: passphrase requests and checks, renewals,
+approval requests with the address that asked and who approved or denied them (web page, chat user, command
+line), settings changes and pairing. *History* in its ⋮ menu shows it (search, Download, Clear), or
+`keyserver history tower`. Nothing secret is recorded. *Global settings*, *Server history* sets how long it is
+kept (365 days by default; 0: no age limit) and how much per server (1024 KB by default); older entries are
+purged daily, the oldest as soon as a server's history is over its size (`keyserver history-keep 90 512`).
+Replacing a server (*New passphrase*) keeps its history; removing it deletes it.
+
+**Unlock approval** (off by default): set per server in its settings, when adding it (*Unlock*), or
+`keyserver approval tower on`. Each request for its passphrase then waits under
+*Waiting for approval* at the top of the page (it appears within 5 seconds, no reload needed) until you press
+*Approve* (or `keyserver approve tower`). The plugin asks again every 10 seconds and then gets it, once,
+within 10 minutes, and only from the address shown (the card warns if another address asks too). *Deny* (`keyserver deny tower`) refuses it. A request nobody answers expires after the
+wait: the server's *Wait for approval* (1 to 2880 minutes, i.e. 48 hours, 30 to start with; `keyserver approval-wait unlock MIN` sets
+the default for servers that never set theirs). Each reply
+tells the plugin how long that is, and it keeps asking exactly that long. Each press of Verify or Test, and each boot, is a new request. Each request has a short name (like `a1b2-c3d4`) and the time it was made, shown on its card and in the
+plugin's output, so you can tell you're approving the one you started. The log records who decided, and from
+where, and when a request expires, lapses uncollected or is replaced.
+Each fetch is its own request: if a new one comes in from the same server, the open one is revoked (even if
+already approved), and its plugin is told so. The card then says it replaced an earlier request, in bold when
+that came from another address, and pressing Approve on a page that still showed the old one does nothing. Approve only a start you expect: a
+stolen flash drive asks the same way.
+
+**Approve in Discord, Slack or Telegram** (optional): each request of a kind that ticks a chat under *Approve in*
+is posted in that server's channel by one bot per service, with **Approve** and **Deny** buttons (buttons only:
+typed answers do nothing). Approved, denied, expired or replaced, wherever it was decided: every message for it
+then says so and loses its buttons. Untick *This web page* to approve in the chats only (the page then shows the
+request without buttons; `keyserver approve` still works). Someone who isn't allowed gets a private "not counted"
+note with their user ID, and the history records it, so you can copy the ID.
+
+Set each bot up once under Global settings (Discord, Slack, Telegram: each has a fold-out *How to set it up*).
+The tokens are kept only in `/data`, never shown again or logged. Every connection goes out from the key server
+(HTTPS, port 443); nothing comes in, so no port forwarding or public URL is needed.
+- **Discord:** a bot in the Developer Portal (*New Application*, *Bot*, *Reset Token*). Turn on *Server Members
+  Intent* to pick approvers from a list. Invite it with *OAuth2*, *URL Generator*: scope *bot*, permissions *View
+  Channels*, *Send Messages*, *Read Message History*. Needs `discord.com` and `gateway.discord.gg`.
+- **Slack:** an app at api.slack.com/apps with *Socket Mode* on (an app-level token `xapp-` with
+  `connections:write`), *Interactivity* on, and the bot scope `chat:write` (plus `users:read`, `channels:read`,
+  `groups:read` for the list of people). Install it and paste both the bot token (`xoxb-`) and the app-level token.
+  Invite it to the channel (`/invite @your-app`). Needs `slack.com` and `wss-primary.slack.com`.
+- **Telegram:** a bot from @BotFather (`/newbot`), added to the group. Only one program may read a bot's updates:
+  no webhook, and not the same bot on two key servers. Group members can't be listed, so approvers are user IDs
+  (pressing a button once shows yours). Telegram doesn't let a bot delete messages older than 48 hours in a group.
+  Needs `api.telegram.org`.
+
+Then in each server's settings, the chat's *Channel* (Discord: the channel's ID, with Developer Mode on,
+right-click, *Copy Channel ID*; Slack: the channel's ID, under its name, *About*; Telegram: the chat's ID, like
+`-1001234567890`) and *Who can approve*: anyone in it, or only the people you list (a user ID and a comment per
+row; for Discord and Slack, ticking people in the list of the channel's members adds them). *Send a test message*
+checks the channel and people as typed, without saving them.
+
+To keep channels tidy, *Delete the bots' messages after* (never, 1 minute after it's answered, 1 hour, 1 day,
+7 or 30 days, or a custom number of minutes; checked every minute) removes the bots' own messages, counted from
+when a request was answered or ended, and *Delete the bots' messages now* clears them at once. An open request's
+message always stays, and so do people's messages.
+
+```bash
+docker exec -i remote-keyfile-keyserver keyserver discord-token        # paste the bot token (slack-token asks for both; telegram-token)
+docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789              # anyone in the channel
+docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789 111...,222...  # only these users
+docker exec remote-keyfile-keyserver keyserver chat tower telegram -1001234567890 --renew          # renewals in another chat
+docker exec remote-keyfile-keyserver keyserver approve-in tower unlock web,discord                 # where each kind is approved
+docker exec remote-keyfile-keyserver keyserver approve-in tower renewal telegram
+docker exec remote-keyfile-keyserver keyserver chat-test tower discord     # ... chat tower discord off: stop
+docker exec remote-keyfile-keyserver keyserver chat-keep tower 60          # chat-clear tower: delete now
+```
+
+**The CA rolls over on its own.** The CA lasts 20 years (Global settings, *Lifetime of new CAs*, 2 to 50; or
 `keyserver ca-lifetime 10`). That applies to the next CA: to change the current one's date, save it and press
 *Start rollover now*. Three years before it expires (a quarter of its lifetime, for short ones) the key server
 makes the next one; each plugin collects it at its daily check and says so. Once every server has it (or a year before the
 old CA expires) the key server switches to it. Nobody re-pairs, and the passphrases are untouched: they are
 encrypted to each server's own key, not to the CA. The Servers page shows the state and who hasn't collected
 it yet; a server that stays offline for the whole rollover has to pair again. To roll over earlier, use
-*Start rollover now* under Settings (or `keyserver ca-rollover`): it runs the same way, and the new CA lasts
+*Start rollover now* under Global settings (or `keyserver ca-rollover`): it runs the same way, and the new CA lasts
 the configured lifetime. *Switch now* (`--switch`) doesn't wait for the servers that haven't collected it.
 
 **Changed the array passphrase?** The passphrase is encrypted to the Unraid server's key, so a new one needs a
 new key and certificate: use *New passphrase* (or `--replace`) and pair that server again (*Re-pair* in the
 plugin). Its old certificate stops working at once.
 
-Other commands: `list`, `remove NAME`, `pending`, `cancel NAME`, `ca`, and for the web UI password:
+Other commands: `list`, `approvals`, `approve NAME`, `deny NAME`, `remove NAME`, `pending`, `cancel NAME`, `ca`, and for the web UI password:
 
 ```bash
 docker exec -it remote-keyfile-keyserver keyserver set-admin-password     # choose your own (kept)
@@ -133,10 +226,11 @@ Any password change logs out every other web UI session.
 | `SERVER_NAMES` | required | names and/or IPs the Unraid servers use to reach this server (they go into its certificate). With Docker port mapping, the Docker host's address |
 | `PUBLIC_URL` | `https://<first name>:<PORT>` | the address shown to users and put in bundles, if a port is mapped differently |
 | `PORT` / `ADMIN_PORT` | 8443 / 8444 | API port (what the plugin calls *API port*) and web UI port. They must differ: separate listeners, and neither serves the other's paths. `ADMIN_PORT=0` turns the web UI off (the command line still works) |
+| `APPROVAL_MINUTES` | 30 | how long a request for unlock approval waits, for servers that haven't set their own *Wait for approval* |
 | `ALLOWED_IPS` | any | comma-separated addresses or CIDRs allowed to connect (both ports) |
 | `ADMIN_PASSWORD_FILE` | | initial web UI password from a file, instead of a generated one |
 | `RATE_LIMIT` | 10 | passphrase requests per minute per IP |
-| `CA_YEARS` | 20 | lifetime of the first CA (2 to 50 years); later ones follow *Lifetime of new CAs* under Settings |
+| `CA_YEARS` | 20 | lifetime of the first CA (2 to 50 years); later ones follow *Lifetime of new CAs* under Global settings |
 | `RUN_UID` / `RUN_GID` | 10001 | |
 
 `/data` holds the CA (with its private key), the server certificate, the admin password hash, each client's

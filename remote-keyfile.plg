@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "remote-keyfile">
 <!ENTITY author    "Maxwell Luong">
-<!ENTITY version   "2026.12.04.2">
+<!ENTITY version   "2026.12.04.3">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
 <!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
 <!ENTITY pkgURL    "https://github.com/maxandcheeses/unraid-remote-keyfile/releases/download/v&version;/&name;-&version;-noarch.txz">
@@ -14,6 +14,26 @@
 
   <CHANGES>
 ###&version;
+- Key server: approvals in Discord, Slack and Telegram, one bot per
+  service, with Approve/Deny buttons (typed answers are gone). Unlock
+  and renewal requests each choose where they are approved and how long
+  they wait (up to 48 hours), with an optional separate channel for
+  renewals. Settings from earlier versions are carried over.
+- Key server: requests are made and then polled at an address the key
+  server gives (older plugins keep working). It tells the plugin how
+  often to ask; how often is settable per kind.
+- Key server: Renew honours renewal approval when it is on, and asks how
+  long the renewed certificate can be collected for. Mark as expiring
+  puts a server in its renewal window for testing.
+- Key server: the page updates live (no refresh needed); history opens
+  as a popup (Esc closes it); Save shows "Saved" next to Cancel; the
+  login page is centered.
+- Plugin: Renew certificate shows Waiting for approval at once and then
+  the outcome; background work no longer holds the page's request open.
+- Plugin: this server's private key is kept out of Unraid Connect's
+  flash backup.
+
+###2026.12.04.2
 - Key server: the login page is left-aligned, with a narrower label
   column.
 
@@ -66,6 +86,11 @@ find /boot/config/plugins/&name; -maxdepth 1 -name '&name;-*-noarch.txz' ! -name
 
 upgradepkg --install-new --reinstall /boot/config/plugins/&name;/&name;-&version;-noarch.txz
 ln -sf /usr/local/emhttp/plugins/&name;/scripts/&name; /usr/local/sbin/&name;
+
+# Keep this server's private key out of Unraid Connect's flash backup (it honours .gitignore files).
+mkdir -p /boot/config/plugins/&name;
+printf '%s\n' "# Remote Keyfile: keep this server's private key out of Unraid Connect's flash backup." \
+  "# After restoring a flash backup, pair this server again." client.pem '*.new' > /boot/config/plugins/&name;/.gitignore
 
 # Daily certificate renewal (renews in the last days before expiry, warns otherwise). A random time per server,
 # kept across upgrades, so many servers don't all ask the key server at once.
