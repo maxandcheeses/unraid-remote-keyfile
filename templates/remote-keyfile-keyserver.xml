@@ -7,12 +7,18 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/maxandcheeses/unraid-remote-keyfile/issues</Support>
   <Project>https://github.com/maxandcheeses/unraid-remote-keyfile/tree/main/keyserver</Project>
-  <Overview>Key server for the Remote Keyfile plugin: holds each Unraid server's array passphrase and hands it out at boot over mutual TLS 1.3, so encrypted arrays start without anyone typing it. Run it on a different machine from the Unraid servers it unlocks (their arrays, and so their Docker, are still locked at boot). Each passphrase is stored only encrypted to its Unraid server's own key: the key server can't read it, and its data alone gives nothing away. Web UI (HTTPS, admin password) to add servers with two one-time pairing codes, renew certificates and manage the CA; also a command line. The first web UI password is printed to the container log until you set your own. Server names is required: the address(es) the Unraid servers use to reach this container, for example this machine's IP.</Overview>
+  <Overview>Key server for the Remote Keyfile plugin: holds each Unraid server's array passphrase and hands it out at boot over mutual TLS 1.3, so encrypted arrays start without anyone typing it. Run it on a different machine from the Unraid servers it unlocks (their arrays, and so their Docker, are still locked at boot). Each passphrase is stored only encrypted to its Unraid server's own key: the key server can't read it, and its data alone gives nothing away. Web UI (HTTPS, admin password) to add servers with two one-time pairing codes, approve unlocks and renewals (also from Discord, Slack or Telegram), pause a server, renew certificates and manage the CA; also a command line. Optional key server passphrase, so its data alone opens nothing; optional certificate of your own for the web UI. The first web UI password is printed to the container log until you set your own. Server names is required: the address(es) the Unraid servers use to reach this container, for example this machine's IP.</Overview>
   <Requires>The Remote Keyfile plugin on each Unraid server to unlock. Run this container on a different machine.</Requires>
   <Category>Security: Tools:Utilities</Category>
+  <License>GPL-3.0</License>
+  <DonateText>If it saves you typing the passphrase after every reboot, you can buy me a coffee.</DonateText>
+  <DonateLink>https://www.buymeacoffee.com/maxwellluong</DonateLink>
+  <TemplateURL>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/templates/remote-keyfile-keyserver.xml</TemplateURL>
   <WebUI>https://[IP]:[PORT:8444]/</WebUI>
   <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-servers.png</Screenshot>
   <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-renew.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-server-settings.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/discord-approval.png</Screenshot>
   <Screenshot>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/docs/screenshots/keyserver-settings.png</Screenshot>
   <Icon>https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/icon.svg</Icon>
   <ExtraParams></ExtraParams>
@@ -23,5 +29,7 @@
   <Config Name="CA lifetime (years)" Target="CA_YEARS" Default="20" Mode="" Description="Lifetime of the CA created at first start, 2 to 50 years. Choose before the first start: later CAs follow Lifetime of new CAs in the web UI (Settings), and the CA rolls over on its own before it expires." Type="Variable" Display="always" Required="false" Mask="false">20</Config>
   <Config Name="Allowed IPs" Target="ALLOWED_IPS" Default="" Mode="" Description="Optional. Comma-separated addresses or CIDRs allowed to connect (both ports), e.g. 192.168.1.0/24. Empty: any." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Public URL" Target="PUBLIC_URL" Default="" Mode="" Description="Optional. The API address shown to users and put in bundles, if the port is mapped to a different one, e.g. https://192.168.1.50:9443." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Unlock approval wait (minutes)" Target="APPROVAL_MINUTES" Default="30" Mode="" Description="How long a request for unlock approval waits, for servers that haven't set their own Wait for approval in the web UI." Type="Variable" Display="advanced" Required="false" Mask="false">30</Config>
+  <Config Name="Web UI certificate" Target="WEB_CERT" Default="" Mode="" Description="Optional. A certificate for the web UI kept up to date by another container, such as docker-certwarden-pull: the path of its fullchain.pem inside this container (mount its folder read-only with a Path below), e.g. /web-cert/fullchain.pem. Its key: privkey.pem beside it, or WEB_KEY. Empty: upload one in the web UI, or use the key server's own. The Unraid servers never see it." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Rate limit" Target="RATE_LIMIT" Default="10" Mode="" Description="Requests per minute per IP on the API port." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
 </Container>
