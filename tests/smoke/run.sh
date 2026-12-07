@@ -298,7 +298,7 @@ class H(ks.AdminHandler):
         self.headers = {'Content-Length': str(len(body)), 'Cookie': 'rk_session=' + tok, 'Host': 'x'}
     def redirect(self, to, headers=()): print('REDIRECT', to)
     def send(self, code, body, *a, **k): print('PAGE', code, (body if isinstance(body, str) else body.decode())[:300].replace(chr(10), ' '))
-    def servers_page(self, s, **k): print('PAGE', k.get('set_err'))
+    def servers_page(self, s, **k): print('PAGE', k.get('set_err'), k.get('web_msg') or '')
 H().do_POST()
 c = ks.chat_cfg(ks.meta('smoke'), 'discord'); print(c.get('users'), c.get('notes'))"; }
 U="('name', 'smoke'), ('approval', '1'), ('p_unlock', 'web'), ('p_unlock', 'discord'), ('discord_chan', '$ch'), ('dkeep', '0'), ('auto', '1')"
@@ -685,6 +685,43 @@ expect "key server knows everyone has it" "waiting for no one" "$(K list 2>&1 | 
 K ca-rollover >/dev/null 2>&1   # the daily step: switches, since every server has it
 for d in /cfg /cfg2; do expect "$d connected after the switch" "^Connected" "$(DIR=$d P check-server 2>&1)"; done
 is "plugin dropped the old CA" [ "$(docker exec "$node" grep -c BEGIN /cfg/ca.pem)" = 1 ]
+
+echo "== certificates: a new server certificate, and your own for the web UI"
+srv_serial() { docker exec "$ks" openssl x509 -in /data/server.pem -noout -serial; }
+web_cn() { docker exec "$ks" sh -c 'echo | openssl s_client -connect 127.0.0.1:8444 2>/dev/null | openssl x509 -noout -subject'; }
+s1=$(srv_serial)
+K server-cert renew >/dev/null 2>&1
+is "server-cert renew makes a new one" [ "$(srv_serial)" != "$s1" ]
+expect "the plugin still connects (it trusts the CA)" "^Connected" "$(P check-server 2>&1)"
+docker exec "$ks" sh -c 'cd /tmp && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout wk.pem -out wc.pem \
+  -days 30 -subj /CN=web.example.test -addext subjectAltName=DNS:web.example.test 2>/dev/null && openssl genpkey -algorithm EC \
+  -pkeyopt ec_paramgen_curve:P-256 -out wk2.pem && chmod 644 wk.pem wc.pem wk2.pem'
+expect "web-cert: a key that doesn't match is refused" "doesn't belong" "$(K web-cert /tmp/wc.pem /tmp/wk2.pem 2>&1 || true)"
+expect "web-cert installs your own" "now serves your certificate" "$(docker exec "$ks" cat /tmp/wc.pem /tmp/wk.pem | K web-cert - 2>&1)"
+expect "the web UI serves it at once" "web.example.test" "$(web_cn)"
+expect "the API port keeps the key server's own" "^Connected" "$(P check-server 2>&1)"
+expect "web-cert remove" "own certificate again" "$(K web-cert remove 2>&1)"
+expect "the web UI serves the key server's own again" "keyserver.test" "$(web_cn)"
+UPLOAD() { KS "   # the Web UI certificate form: a real multipart upload of two files (paths in the container)
+import io, secrets
+tok = secrets.token_urlsafe(32); ks.SESSIONS[tok] = {'csrf': 'c' * 32, 'expires': 9e12, 'end': 9e12, 'stamp': ks.admin_stamp()}
+b = 'rkboundary'; parts = [('csrf', None, b'c' * 32), ('cert', 'fullchain.pem', open('$1', 'rb').read()), ('key', 'privkey.pem', open('$2', 'rb').read())]
+body = b''.join(f'--{b}\r\nContent-Disposition: form-data; name=\"{n}\"'.encode() + (f'; filename=\"{fn}\"'.encode() if fn else b'')
+                + b'\r\n\r\n' + d + b'\r\n' for n, fn, d in parts) + f'--{b}--\r\n'.encode()
+class H(ks.AdminHandler):
+    def __init__(self):
+        self.path, self.client_address, self.rfile = '/web-cert', ('192.168.1.9', 1), io.BytesIO(body)
+        self.headers = {'Content-Length': str(len(body)), 'Content-Type': 'multipart/form-data; boundary=' + b,
+                        'Cookie': 'rk_session=' + tok, 'Host': 'web.example.test:8444'}
+    def send(self, code, body, *a, **k): print('PAGE', code)
+    def servers_page(self, s, **k): print(k.get('web_msg') or '')
+H().do_POST()"; }
+expect "web UI upload: the key file chosen as the certificate is caught" "looks like the private key" "$(UPLOAD /tmp/wk.pem /tmp/wc.pem)"
+expect "web UI upload: a key that does not match is refused" "the private key doesn.*belong to the certificate" "$(UPLOAD /tmp/wc.pem /tmp/wk2.pem)"
+expect "web UI upload (the real POST handler)" "now served with your certificate.*no restart" "$(UPLOAD /tmp/wc.pem /tmp/wk.pem)"
+expect "...served from the next connection, no restart" "web.example.test" "$(web_cn)"
+expect "web UI: Use the key server's own" "Back to the key server.*certificate" "$(WEB "[('remove', '1')]" /web-cert)"
+expect "...served from the next connection" "keyserver.test" "$(web_cn)"
 
 echo "== removal"
 K remove smoke >/dev/null 2>&1

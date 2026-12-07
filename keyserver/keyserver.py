@@ -67,6 +67,16 @@ client) and the encrypted passphrase. A web UI (ADMIN_PORT) and this command lin
   keyserver pending               open pairing codes            keyserver cancel NAME   drop them
   keyserver set-admin-password    set your own web UI password (asked, or read from stdin)
   keyserver reset-admin-password  forgot it? make a new temporary password, print it, log everyone out
+  keyserver server-cert           the certificates this key server serves: its own on the API port (from its CA),
+                                    and the web UI's
+  keyserver server-cert renew     make a new key and certificate for the API port now (and for the web UI, unless it
+                                    has your own). Normally renewed on its own 30 days before it expires, or when
+                                    SERVER_NAMES changes. The Unraid servers trust the CA, so nothing changes for them
+  keyserver web-cert FILE...      serve the web UI with your own certificate (from your CA, or a public one such as
+                                    Let's Encrypt): PEM files holding the certificate, any intermediates, and its
+                                    private key without a passphrase; "-" reads them from stdin. The API port keeps
+                                    the key server's own. Never renewed on its own: give it a new one in time
+  keyserver web-cert remove       serve the web UI with the key server's own certificate again
   keyserver ca                    print the CA certificates the Unraid servers trust (current, and next during a rollover)
   keyserver ca-lifetime [YEARS]   how long new CAs last (default 20, 2 to 50); the current one keeps its date
   keyserver ca-rollover           start a CA rollover now (normally automatic, before the CA expires);
@@ -76,6 +86,8 @@ client) and the encrypted passphrase. A web UI (ADMIN_PORT) and this command lin
 The passphrase is asked twice on a terminal (docker exec -it), or read from stdin (one line).
 """
 import base64
+import email.parser
+import email.policy
 import getpass
 import hashlib
 import hmac
@@ -110,6 +122,14 @@ ROLL_SWITCH = 365                 # by then the server certificate moves to the 
                                   # (both at most a quarter / a twelfth of the CA's lifetime, for short-lived CAs)
 SETTINGS = f"{DATA}/settings.json"
 SRV_KEY, SRV_CRT = f"{DATA}/server.key", f"{DATA}/server.pem"
+# Your own certificate for the web UI (else it uses SRV_CRT): the full chain and its private key, as fullchain.pem and
+# privkey.pem. Uploaded ones are kept in WEB_DIR; WEB_CERT (and WEB_KEY, default privkey.pem beside it) name files kept
+# up to date by something else, such as docker-certwarden-pull, and the web UI then only shows them.
+WEB_DIR = f"{DATA}/web"
+WEB_CRT = os.environ.get("WEB_CERT") or f"{WEB_DIR}/fullchain.pem"
+WEB_KEY = os.environ.get("WEB_KEY") or os.path.join(os.path.dirname(WEB_CRT), "privkey.pem")
+WEB_EXTERNAL = bool(os.environ.get("WEB_CERT"))
+OLD_WEB_PEM = f"{DATA}/web.pem"   # before 2026.12.07: key and chain in one file (migrate_web_pem)
 ADMIN = f"{DATA}/admin.json"
 CLIENTS, PENDING = f"{DATA}/clients", f"{DATA}/pending"
 APPROVAL_MIN, APPROVAL_MAX, APPROVAL_DEFAULT = 1, 2880, 30   # minutes an unanswered approval request waits
@@ -1012,18 +1032,156 @@ def server_cert_ok(san):
     return r.returncode == 0 and have == sorted(san.split(",")) and ours
 
 
-def ensure_server_cert():
-    """(Re)issue the server certificate when missing, expiring soon, or SERVER_NAMES changed. True if renewed."""
+def ensure_server_cert(force=False):
+    """(Re)issue the server certificate when missing, expiring soon, or SERVER_NAMES changed, or now (force: keyserver
+    server-cert renew). A new key each time; the Unraid servers trust the CA, not this certificate, so nothing changes
+    for them. True if renewed."""
     names, san = server_names()
-    if server_cert_ok(san):
+    if not force and server_cert_ok(san):
         return False
-    log(f"issuing the server certificate for {san}")
+    log(f"issuing the server certificate for {san}" + (" (asked for)" if force else ""))
     key = openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
     crt, _ = sign(key, names[0], "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                   f"extendedKeyUsage=serverAuth\nsubjectAltName={san}\n", SERVER_DAYS)
     write_private(SRV_KEY, key)
     write_private(SRV_CRT, crt)
     return True
+
+
+PEM_RE = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.S)
+
+
+def cert_info(pem):
+    """What a certificate says, for display: {subject, issuer, names (list), end (text), days (left, int)}."""
+    out = openssl("x509", "-in", "{0}", "-noout", "-nameopt", "oneline", "-subject", "-issuer", "-enddate", "-ext",
+                  "subjectAltName", files=[pem]).decode(errors="replace")
+    get = lambda k: next((l.split("=", 1)[1].strip() for l in out.splitlines() if l.startswith(k + "=")), "")
+    san = next((l for l in out.splitlines() if "DNS:" in l or "IP Address:" in l), "")
+    end = get("notAfter")
+    try:
+        days = int((ssl.cert_time_to_seconds(end) - time.time()) // 86400)
+    except ValueError:
+        days = 0
+    short = lambda dn: (re.search(r"\bCN = ([^,]+)", dn) or re.search(r"\bO = ([^,]+)", dn) or [dn, dn])[1].strip()
+    return {"subject": short(get("subject")), "issuer": short(get("issuer")), "end": end, "days": days,
+            "names": [x.strip().replace("IP Address:", "").replace("DNS:", "") for x in san.split(",") if x.strip()]}
+
+
+def web_has():
+    return os.path.exists(WEB_CRT) and os.path.exists(WEB_KEY)
+
+
+def migrate_web_pem():
+    """An uploaded certificate from before 2026.12.07 (web.pem: key and chain in one file) becomes web/fullchain.pem
+    and web/privkey.pem."""
+    if not os.path.exists(OLD_WEB_PEM):
+        return
+    with open(OLD_WEB_PEM, "rb") as f:
+        blocks = [(m.group(1), m.group(0) + b"\n") for m in PEM_RE.finditer(f.read())]
+    certs = [b for t, b in blocks if t == b"CERTIFICATE"]
+    keys = [b for t, b in blocks if t.endswith(b"PRIVATE KEY")]
+    if certs and len(keys) == 1 and not os.path.exists(f"{WEB_DIR}/fullchain.pem"):
+        os.makedirs(WEB_DIR, mode=0o700, exist_ok=True)
+        write_private(f"{WEB_DIR}/privkey.pem", keys[0])
+        write_private(f"{WEB_DIR}/fullchain.pem", b"".join(certs), 0o644)
+        log(f"web UI certificate: moved {OLD_WEB_PEM} to {WEB_DIR}/fullchain.pem and privkey.pem")
+    os.remove(OLD_WEB_PEM)
+
+
+def web_cert():
+    """(own, info): whether the web UI uses your own certificate, and what the one it serves says."""
+    own = web_has()
+    with open(WEB_CRT if own else SRV_CRT, "rb") as f:
+        pem = f.read()
+    return own, cert_info(next(m.group(0) for m in PEM_RE.finditer(pem) if m.group(1) == b"CERTIFICATE"))
+
+
+def name_covered(host, names):
+    """Does a certificate naming names (DNS names, wildcards, IPs) cover host?"""
+    host = host.strip("[]").rstrip(".").lower()
+    for n in (x.lower() for x in names):
+        if n == host or (n.startswith("*.") and "." in host and host.split(".", 1)[1] == n[2:]):
+            return True
+    return False
+
+
+def set_web_cert(pem, who, key_pem=None):
+    """Use your own certificate for the web UI: PEM with the certificate, any intermediates, and its private key
+    (unencrypted), in any order; or (web UI) the certificate file in pem and the key file in key_pem. Checked (key
+    matches, not expired, loads) before it replaces anything. Returns its info."""
+    if WEB_EXTERNAL:
+        raise Fail(f"the web UI certificate comes from WEB_CERT ({WEB_CRT}), kept up to date outside the key server: "
+                   "change it there, or unset WEB_CERT")
+    pem = pem.encode() if isinstance(pem, str) else pem
+    if key_pem is not None:   # two files: say which one is wrong
+        if not pem.strip() or not key_pem.strip():
+            raise Fail("choose both files: the certificate and its private key")
+        if b"-----BEGIN CERTIFICATE-----" not in pem:
+            raise Fail("the certificate file holds no certificate (PEM, starting -----BEGIN CERTIFICATE-----)"
+                       + ("; it looks like the private key: choose it under Private key" if b"PRIVATE KEY-----" in pem else ""))
+        if b"PRIVATE KEY-----" not in key_pem:
+            raise Fail("the private key file holds no private key (PEM, starting -----BEGIN PRIVATE KEY-----)"
+                       + ("; it looks like a certificate: choose it under Certificate" if b"CERTIFICATE-----" in key_pem else ""))
+        pem = pem.rstrip() + b"\n" + key_pem
+    blocks = [(m.group(1).decode(), m.group(0) + b"\n") for m in PEM_RE.finditer(pem.replace(b"\r\n", b"\n"))]
+    certs = [b for t, b in blocks if t == "CERTIFICATE"]
+    keys = [(t, b) for t, b in blocks if t.endswith("PRIVATE KEY")]
+    if not certs:
+        raise Fail("no certificate found: give the PEM text, starting -----BEGIN CERTIFICATE-----")
+    if len(keys) != 1:
+        raise Fail(f"no private key: this has {len(certs)} certificate{'s' if len(certs) != 1 else ''} but not the key "
+                   "that goes with them. Add it too (Let's Encrypt: privkey.pem, beside fullchain.pem)" if not keys else "more than one private key: give only the certificate's own")
+    if keys[0][0] == "ENCRYPTED PRIVATE KEY" or b"ENCRYPTED" in keys[0][1]:
+        raise Fail("the private key is protected by a passphrase: remove it first (openssl pkey -in key.pem -out plain.pem)")
+    key = keys[0][1]
+    try:
+        same = (openssl("x509", "-in", "{0}", "-noout", "-pubkey", files=[certs[0]])
+                == openssl("pkey", "-in", "{0}", "-pubout", files=[key]))
+    except Fail as e:
+        raise Fail(f"could not read the certificate or key ({e})")
+    if not same:
+        raise Fail("the private key doesn't belong to the certificate (the first certificate given must be the server's own)")
+    info = cert_info(certs[0])
+    if info["days"] < 0 or subprocess.run(["openssl", "x509", "-noout", "-checkend", "0"], input=certs[0],
+                                          capture_output=True).returncode:
+        raise Fail(f"the certificate has expired ({info['end']})")
+    os.makedirs(WEB_DIR, mode=0o700, exist_ok=True)
+    tk, tc = WEB_KEY + ".new", WEB_CRT + ".new"
+    write_private(tk, key)
+    write_private(tc, b"".join(certs), 0o644)
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(tc, tk)
+    except (ssl.SSLError, OSError) as e:
+        for t in (tk, tc):
+            os.remove(t)
+        raise Fail(f"the certificate and key don't load ({e})")
+    os.replace(tk, WEB_KEY)   # between the two, the TLS refresh finds them mismatched and keeps serving the old pair
+    os.replace(tc, WEB_CRT)
+    changed()
+    log(f"web UI certificate: now your own, for {', '.join(info['names']) or info['subject']}, issued by "
+        f"{info['issuer']}, expires {info['end']} ({who})")
+    return info
+
+
+def clear_web_cert(who):
+    """Back to the key server's own certificate for the web UI. False if it already used it."""
+    if WEB_EXTERNAL:
+        raise Fail(f"the web UI certificate comes from WEB_CERT ({WEB_CRT}): unset WEB_CERT to use the key server's own")
+    if not (os.path.exists(WEB_CRT) or os.path.exists(WEB_KEY)):
+        return False
+    for p in (WEB_CRT, WEB_KEY):   # the certificate first: without it the key alone is never used
+        if os.path.exists(p):
+            os.remove(p)
+    changed()
+    log(f"web UI certificate: back to the key server's own ({who})")
+    return True
+
+
+def cert_line(info):
+    """One line about a certificate, for the command line and the log."""
+    left = "expired" if info["days"] < 0 else f"in {info['days']} days"
+    return (f"{info['subject']}, issued by {info['issuer']}; names {', '.join(info['names']) or '(none)'}; "
+            f"expires {info['end']} ({left})")
 
 
 # --- clients ----------------------------------------------------------------------------------------------------
@@ -3113,8 +3271,24 @@ class BaseHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 <= n <= limit:
             raise Fail("request too large")
-        raw = self.rfile.read(n).decode("utf-8", "replace")
-        self.multi = parse_qs(raw, keep_blank_values=True)   # repeated fields (a list of rows), in order
+        raw = self.rfile.read(n)
+        self.files = {}   # uploads (multipart/form-data): field name -> bytes
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.lower().startswith("multipart/form-data"):
+            msg_ = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+                b"Content-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + raw)
+            if not msg_.is_multipart():
+                raise Fail("malformed upload")
+            self.multi = {}
+            for part in msg_.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                data = part.get_payload(decode=True) or b""
+                if name and part.get_filename() is not None:
+                    self.files[name] = data
+                elif name:
+                    self.multi.setdefault(name, []).append(data.decode("utf-8", "replace"))
+        else:
+            self.multi = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)   # repeated fields (rows), in order
         return {k: v[0] for k, v in self.multi.items()}
 
 
@@ -3419,6 +3593,11 @@ form.inline{display:inline;margin:0}
 .ok{color:#3c3}.warn{color:#e0a000}.bad{color:#e05d44}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
 .code{font:bold 2em/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.08em}
+input[type=file]{font:inherit;font-size:.9em;color:#888}
+input[type=file]::file-selector-button{font:inherit;font-size:10px;line-height:14px;font-weight:bold;text-transform:uppercase;letter-spacing:1.5px;
+ color:var(--b);cursor:pointer;padding:2px 9px;margin-right:10px;border:1px solid transparent;border-radius:6px;
+ background:linear-gradient(var(--fill),var(--fill)) padding-box,linear-gradient(90deg,var(--a),var(--b)) border-box}
+input[type=file]::file-selector-button:hover{background:linear-gradient(90deg,var(--a),var(--b)) border-box;color:#fff}
 textarea{width:100%;max-width:640px;height:15rem;font:12px/1.35 ui-monospace,Menlo,Consolas,monospace;border:1px solid rgba(128,128,128,.3);
  background:transparent;color:var(--fg);padding:.6rem}
 details>summary{cursor:pointer}
@@ -3472,7 +3651,7 @@ details>summary{cursor:pointer}
 .menu-list .danger:hover,.menu-list .danger:focus{color:#e05d44}
 /* compact table (codes waiting for pickup) */
 table.list{border-collapse:collapse;margin:.4em 0}
-table.list th,table.list td{padding:3px 14px 3px 0;text-align:left;font-weight:normal;vertical-align:middle}table.list th{color:#888;font-size:.9em}
+table.list th,table.list td{padding:3px 14px 3px 0;text-align:left;font-weight:normal;vertical-align:middle}table.list th{color:#888;font-size:.9em}a.hsort{color:inherit;text-decoration:none}a.hsort:hover{color:var(--b)}
 /* result and warning boxes */
 .msg{display:flex;gap:.7em;align-items:flex-start;margin:.4em 0 .9em;padding:8px 12px;border-left:3px solid;line-height:1.45;max-width:60em}
 .msg i{font-style:normal;font-weight:bold}.msg.err{border-color:#e05d44;background:rgba(224,93,68,.1)}.msg.err i{color:#e05d44}
@@ -3490,8 +3669,8 @@ table.list th,table.list td{padding:3px 14px 3px 0;text-align:left;font-weight:n
 #hist{z-index:8900}
 .dialog.wide{width:min(980px,96vw);max-height:88vh;display:flex;flex-direction:column}
 .dialog.wide h3{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.dialog .x{background:none;border:0;color:inherit;font-size:1.4em;line-height:1;cursor:pointer;padding:0 4px;opacity:.7}
-.dialog .x:hover{opacity:1}
+.dialog .x{all:unset;cursor:pointer;opacity:.7;font-size:1.4em;line-height:1;padding:0 4px;margin-right:-4px}
+.dialog .x:hover,.dialog .x:focus-visible{opacity:1}.dialog .x:focus-visible{outline:1px solid currentColor;outline-offset:1px}
 .hbody{overflow:auto;padding:4px 16px 16px}
 .dialog{width:min(520px,94vw);border-radius:6px;background:var(--bg);border:1px solid rgba(128,128,128,.35);box-shadow:0 10px 40px rgba(0,0,0,.5)}
 .dialog h3{margin:0;font-size:1.15em;padding:12px 16px;border-bottom:1px solid rgba(128,128,128,.3)}
@@ -3667,9 +3846,10 @@ class AdminHandler(BaseHandler):
                'dlg.classList.add("open");dn.focus();});'
                # a server's history in a popup (the link still opens a page without script); Escape, x or a click outside closes it
                'var hd=document.getElementById("hist"),hb=document.getElementById("hist-b"),hlast=null;'
-               'function hload(n,q){fetch("/history?part=1&name="+encodeURIComponent(n)+"&q="+encodeURIComponent(q||""),{credentials:"same-origin",cache:"no-store"})'
+               'function hload(n,q,o){fetch("/history?part=1&name="+encodeURIComponent(n)+"&q="+encodeURIComponent(q||"")+"&order="+(o||"new"),{credentials:"same-origin",cache:"no-store"})'
                '.then(function(r){if(!r.ok)throw r;return r.text();}).then(function(t){hb.innerHTML=t;'
-               'var f=hb.querySelector(".hsearch");if(f)f.addEventListener("submit",function(e){e.preventDefault();hload(n,f.querySelector("[name=q]").value);});'
+               'var f=hb.querySelector(".hsearch");if(f)f.addEventListener("submit",function(e){e.preventDefault();hload(n,f.querySelector("[name=q]").value,o);});'
+               'var so=hb.querySelector(".hsort");if(so)so.addEventListener("click",function(e){e.preventDefault();hload(n,q,so.dataset.order);});'
                'var i=hb.querySelector("[name=q]");if(i&&q)i.focus();}).catch(function(){hb.innerHTML="<div class=empty>Could not load the history.</div>";});}'
                'function hopen(n){hlast=document.activeElement;document.getElementById("hist-t").textContent="History of "+n;hb.innerHTML="<div class=mute>Loading&hellip;</div>";'
                'hd.classList.add("open");document.querySelectorAll("details.menu[open],.menu details[open]").forEach(function(d){d.open=false;});hload(n,"");document.getElementById("hist-x").focus();}'
@@ -3863,7 +4043,8 @@ class AdminHandler(BaseHandler):
         """Locked (key server passphrase set, restarted): the Unlock form, on every page."""
         if not s or not vault_locked():
             return ""
-        return (f'<form method="post" action="/vault-unlock" class="msg err" role="alert">{self.csrf_field(s)}<i>&#10005;</i>'
+        return (f'<form method="post" action="/vault-unlock" class="msg err" role="alert">{self.csrf_field(s)}'
+                f'{self.pm_user("key server passphrase")}<i>&#10005;</i>'
                 '<div class="grow"><b>Locked: Unraid servers get no passphrase until you unlock the key server</b><br>'
                 'It has a key server passphrase and was restarted, so it can\'t open the stored passphrases. Unraid servers '
                 'that ask meanwhile are told it is locked and keep asking (up to their unlock wait).'
@@ -3887,13 +4068,20 @@ class AdminHandler(BaseHandler):
             self.send_header(k, v)
         self.end_headers()
 
+    @staticmethod
+    def pm_user(name):
+        """A username for password managers, which file a password under the username in its form: without one, the
+        admin password and the key server passphrase would be one blank-username entry, autofilled into each other's
+        fields. Not shown, never read by the server."""
+        return f'<input type="text" name="username" value="{esc(name)}" autocomplete="username" style="display:none" tabindex="-1" aria-hidden="true">'
+
     def csrf_field(self, s):
         return f'<input type="hidden" name="csrf" value="{s["csrf"]}">'
 
     # pages
     def login_page(self, err="", code=200):
         self.page("Log in", '<div class="login"><h2>Key server</h2><div class="sub">Log in to manage it</div>' + (msg("err", err) if err else "")
-                  + '<form method="post" action="/login">'
+                  + '<form method="post" action="/login">' + self.pm_user("admin")
                   + row('<label for="pw">Admin password:</label>',
                         '<input type="password" id="pw" name="password" autofocus autocomplete="current-password">')
                   + '<div class="buttons"><button>Log in</button></div></form></div>', code=code)
@@ -4097,7 +4285,7 @@ class AdminHandler(BaseHandler):
                 + '<li>Press <b>Send a test message</b>, then Save.</li></ol></details>')
 
     def servers_page(self, s, err="", name="", code="", pw_msg="", ca_err="", settings_open=False, appr_err="", set_err=None, disc_msg=None,
-                     hist_err="", vault_msg=""):
+                     hist_err="", vault_msg="", web_msg=""):
         """The one page: a card per Unraid server, codes waiting for pickup, Add an Unraid server (one tab), and Global settings (another)."""
         cards, expired, due = "", [], []     # servers that need someone to act
         for cn in client_names():
@@ -4249,7 +4437,7 @@ class AdminHandler(BaseHandler):
                   + (cards or '<div class="empty" data-none>No servers yet. Add one below with a pairing code from its plugin.</div>')
                   + f'<div data-live="pend">{pend}</div>'
                   + f'<div id="addbox"{"" if (err or not cards) else " hidden"}{" data-open=1" if (err or not cards) else ""}>'
-                  + self.add_form(s, err, name, code=code) + '</div></div>' + self.settings_block(s, pw_msg, ca_err, settings_open, appr_err, disc_msg, hist_err, vault_msg), s)
+                  + self.add_form(s, err, name, code=code) + '</div></div>' + self.settings_block(s, pw_msg, ca_err, settings_open, appr_err, disc_msg, hist_err, vault_msg, web_msg), s)
 
     def pause_menu(self, s, name, p):
         """On a card: Pause for a while, until resumed, or a custom time; while paused, Resume (and change the time)."""
@@ -4358,13 +4546,17 @@ class AdminHandler(BaseHandler):
                   + row("&nbsp;", '<div class="buttons"><button>Allow renewal</button><a class="btn" href="/">Cancel</a></div>')
                   + '</form>', s)
 
-    def history_body(self, s, name, q="", popup=False):
+    def history_body(self, s, name, q="", popup=False, old=False):
+        """A server's history: newest first, or oldest first (old); the When header switches between them."""
         ev = history(name)
         days, kb = history_keep()
         size = os.path.getsize(hist_file(name)) if os.path.exists(hist_file(name)) else 0
         shown = [e for e in ev if q.lower() in e[1].lower()] if q else ev
         rows = "".join(f'<tr><td class="mono" style="white-space:nowrap">{esc(stamp(t))}</td><td>{esc(t_)}</td></tr>'
-                       for t, t_ in reversed(shown[-HIST_SHOW:]))
+                       for t, t_ in (shown[:HIST_SHOW] if old else reversed(shown[-HIST_SHOW:])))
+        flip = "new" if old else "old"
+        sort = (f'<a class="hsort" href="/history?name={quote(name)}&amp;q={quote(q)}&amp;order={flip}" data-order="{flip}" '
+                f'title="Show {"newest" if old else "oldest"} first">When {"&#9650;" if old else "&#9660;"}</a>')
         arg = f'{self.csrf_field(s)}<input type="hidden" name="name" value="{esc(name)}">'
         return (f'<div class="section head first"><span class="grow">{"" if popup else f"History of {esc(name)}"}</span>'
                 f'<a class="btn small" href="/history.txt?name={quote(name)}">Download</a>'
@@ -4372,21 +4564,22 @@ class AdminHandler(BaseHandler):
                 f'data-confirm="Its events so far are deleted from the key server. The container log keeps its own copy.">{arg}'
                 '<button class="small">Clear&hellip;</button></form>' + ("" if popup else '<a class="btn small" href="/">Back</a>') + '</div>'
                 f'<div class="intro">Its requests (passphrase, checks, renewals), approval requests with the address that asked and '
-                f'who approved or denied them, settings changes and pairing; newest first. No passphrases, keys or tokens. '
+                f'who approved or denied them, settings changes and pairing. No passphrases, keys or tokens. '
                 f'{len(ev)} event{"s" if len(ev) != 1 else ""}, {max(1, size // 1024) if size else 0} KB; kept '
                 f'{f"{days} days" if days else "with no age limit"}, at most {kb} KB (Global settings, Server history).</div>'
                 f'<form method="get" action="/history" class="hsearch"><input type="hidden" name="name" value="{esc(name)}">'
+                f'<input type="hidden" name="order" value="{"old" if old else "new"}">'
                 + row('<label for="hq">Search:</label>', f'<span class="row"><input type="text" id="hq" name="q" value="{esc(q)}" '
                       'placeholder="approval, Discord, renew, an address..."> <button class="small">Search</button></span>')
                 + '</form>'
-                + (f'<div class="mute">Showing the newest {HIST_SHOW} of {len(shown)}: Download has them all.</div>' if len(shown) > HIST_SHOW else "")
-                + (f'<table class="list"><thead><tr><th>When</th><th>What</th></tr></thead><tbody>{rows}</tbody></table>'
+                + (f'<div class="mute">Showing the {"oldest" if old else "newest"} {HIST_SHOW} of {len(shown)}: Download has them all.</div>' if len(shown) > HIST_SHOW else "")
+                + (f'<table class="list"><thead><tr><th aria-sort="{"ascending" if old else "descending"}">{sort}</th><th>What</th></tr></thead><tbody>{rows}</tbody></table>'
                    if rows else '<div class="empty">Nothing recorded' + (' matches.' if q else ' yet.') + '</div>'))
 
-    def history_page(self, s, name, q="", part=False):
+    def history_page(self, s, name, q="", part=False, old=False):
         if part:   # the popup's contents
-            return self.send(200, self.history_body(s, name, q, popup=True), "text/html; charset=utf-8", [("Cache-Control", "no-store")])
-        self.page(f"History: {name}", f'<div class="histpage">{self.history_body(s, name, q)}</div>', s)
+            return self.send(200, self.history_body(s, name, q, True, old), "text/html; charset=utf-8", [("Cache-Control", "no-store")])
+        self.page(f"History: {name}", f'<div class="histpage">{self.history_body(s, name, q, old=old)}</div>', s)
 
     def result_page(self, s, name, bundle, scode):
         self.page("Saved",
@@ -4404,10 +4597,10 @@ class AdminHandler(BaseHandler):
                   '<div class="buttons"><button type="button" data-copy="bundle">Copy</button></div></details>'
                   + row("&nbsp;", '<div class="buttons"><a class="btn" href="/">Done</a></div>'), s)
 
-    def settings_block(self, s, pw_msg="", ca_err="", open_=False, appr_err="", disc_msg=None, hist_err="", vault_msg=""):
+    def settings_block(self, s, pw_msg="", ca_err="", open_=False, appr_err="", disc_msg=None, hist_err="", vault_msg="", web_msg=""):
         """Global settings, its own tab: the admin password, approval waits, the chat bots, history and the certificate authority."""
         return (f'<div id="panel-settings" class="setbody" role="tabpanel" aria-labelledby="tab-settings" hidden{" data-open=1" if open_ else ""}>'
-                f'<form method="post" action="/password" id="password">{self.csrf_field(s)}'
+                f'<form method="post" action="/password" id="password">{self.csrf_field(s)}{self.pm_user("admin")}'
                 '<div class="section">Admin password</div><div class="intro">Changing it logs out every other session. '
                 'If forgotten, run <span class="mono">keyserver reset-admin-password</span>.</div>'
                 f'{pw_msg}'
@@ -4418,11 +4611,11 @@ class AdminHandler(BaseHandler):
                 + row("&nbsp;", '<div class="buttons"><button>Change</button></div>')
                 + '</form>'
                 + self.vault_section(s, vault_msg) + self.waits_section(s, appr_err) + "".join(self.chat_section(s, k, disc_msg) for k in SERVICES)
-                + self.history_section(s, hist_err) + self.ca_section(s, ca_err) + '</div>')
+                + self.history_section(s, hist_err) + self.webcert_section(s, web_msg) + self.ca_section(s, ca_err) + '</div>')
 
     def vault_section(self, s, vmsg=""):
         """Global settings: the optional key server passphrase (set, change, lock, remove)."""
-        c = self.csrf_field(s)
+        c = self.csrf_field(s) + self.pm_user("key server passphrase")
         head = ('<div class="section" id="vault">Key server passphrase</div><div class="intro">Optional. Seals every stored '
                 'passphrase again with one only you know, kept nowhere on the key server, so a copy of its data opens nothing. '
                 'After every restart the key server is locked, and Unraid servers get nothing until you unlock it on this '
@@ -4559,10 +4752,48 @@ class AdminHandler(BaseHandler):
                       f"{ALLOW_MIN} to {ALLOW_MAX}, from Renew or approval; Renew can set its own")
                 + setbar() + '</form>')
 
-    def settings_page(self, s, pw_msg="", ca_err="", appr_err="", disc_msg=None, hist_err="", vault_msg=""):
+    def settings_page(self, s, pw_msg="", ca_err="", appr_err="", disc_msg=None, hist_err="", vault_msg="", web_msg=""):
         """A Settings form's result: the page again, with Settings open."""
         self.servers_page(s, pw_msg=pw_msg, ca_err=ca_err, settings_open=True, appr_err=appr_err, disc_msg=disc_msg, hist_err=hist_err,
-                          vault_msg=vault_msg)
+                          vault_msg=vault_msg, web_msg=web_msg)
+
+    def webcert_section(self, s, wmsg=""):
+        """Global settings: the certificate the web UI is served with (the key server's own, or one you upload)."""
+        c = self.csrf_field(s)
+        try:
+            own, info = web_cert()
+            left = info["days"]
+            now = (f'{"your own" if own else "the key server&#39;s own"}: {esc(info["subject"])}, issued by {esc(info["issuer"])}'
+                   f'<span class="help">names: {esc(", ".join(info["names"]) or "(none)")}</span>'
+                   f'<span class="help{" bad" if left < 0 else " warn" if own and left <= 30 else ""}">expires {esc(info["end"])} '
+                   f'({"expired" if left < 0 else "in " + human_days(left)}){"" if own else ", renewed on its own"}</span>')
+        except (Fail, OSError, StopIteration) as e:
+            own, now = web_has(), f'<span class="bad">can\'t read it: {esc(str(e))}</span>'
+        head = ('<div class="section" id="webcert">Web UI certificate</div><div class="intro">The certificate this page is '
+                'served with. By default it is the key server\'s own, from its CA, which browsers don\'t know, so they warn. '
+                'Use your own (from your CA, or a public one such as Let\'s Encrypt) for the address you open this page by; '
+                'it is never renewed on its own. The Unraid servers are unaffected: the API port keeps the key server\'s own '
+                '(a new one now: <span class="mono">keyserver server-cert renew</span>).</div>' + (wmsg or ""))
+        if WEB_EXTERNAL:   # kept up to date by something else: show it, nothing to change here
+            return (head + row("From:", f'<span class="mono">{esc(WEB_CRT)}</span> (WEB_CERT)<span class="help">key: '
+                                        f'<span class="mono">{esc(WEB_KEY)}</span> (WEB_KEY)</span>',
+                               "kept up to date outside the key server (such as by docker-certwarden-pull); used from the "
+                               "next connection whenever the file changes")
+                    + row("Now:", now if own else "not there yet: the key server's own is served until it is"))
+        return (head
+                + row("Now:", now)
+                + f'<form method="post" action="/web-cert" enctype="multipart/form-data">{c}'
+                + row('<label for="wcc">Certificate:</label>',
+                      '<input type="file" id="wcc" name="cert" accept=".pem,.crt,.cer" required>',
+                      "the certificate with its intermediates, as PEM (Let's Encrypt: fullchain.pem)")
+                + row('<label for="wck">Private key:</label>',
+                      '<input type="file" id="wck" name="key" accept=".pem,.key" required>',
+                      "its private key, as PEM without a passphrase (Let's Encrypt: privkey.pem). Kept only on this key server")
+                + row("&nbsp;", '<div class="buttons"><button>Use this certificate</button></div>') + '</form>'
+                + (f'<form method="post" action="/web-cert" data-title="Use the key server\'s own certificate?" data-verb="Use it" '
+                   'data-confirm="This page is served with the key server\'s own certificate again; browsers that don\'t know '
+                   f'its CA warn.">{c}<input type="hidden" name="remove" value="1">'
+                   + row("&nbsp;", '<button class="small">Use the key server&#39;s own</button>') + '</form>' if own else ""))
 
     def ca_section(self, s, err=""):
         """CA status and the manual rollover controls (normally all automatic)."""
@@ -4623,7 +4854,7 @@ class AdminHandler(BaseHandler):
             if n not in client_names():
                 return self.redirect("/")
             if path == "/history":
-                return self.history_page(s, n, q.get("q", ""), q.get("part") == "1")
+                return self.history_page(s, n, q.get("q", ""), q.get("part") == "1", q.get("order") == "old")
             body = "".join(f"{stamp(t)}  {t_}\n" for t, t_ in history(n))
             return self.send(200, body, headers=[("Content-Disposition", f'attachment; filename="{n}-history.txt"'),
                                                  ("Cache-Control", "no-store")])
@@ -4851,6 +5082,25 @@ class AdminHandler(BaseHandler):
                 clear_history(n)
                 log(f"web UI: history of {n} cleared (from {ip})")
             return self.redirect(f"/#history={quote(n)}")
+        if self.path == "/web-cert":
+            who = f"web UI, from {ip}"
+            try:
+                if f.get("remove"):
+                    clear_web_cert(who)
+                    note = msg("ok", "Back to the key server's own certificate",
+                               "It is in use from the next connection on; browsers that don't know its CA warn again.")
+                else:
+                    info = set_web_cert(self.files.get("cert", b""), who, key_pem=self.files.get("key", b""))
+                    host = self.headers.get("Host") or ""
+                    host = host[1:host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
+                    off = host and not name_covered(host, info["names"])
+                    note = msg("warn" if off else "ok", "This page is now served with your certificate",
+                               f"It doesn't name {host}, the address this page was opened with, so browsers will warn "
+                               "here: open it by a name the certificate has, or upload one that names it." if off else
+                               "It is in use from the next connection on: no restart needed.")
+            except (Fail, OSError) as e:
+                note = msg("err", "Not changed", str(e))
+            return self.settings_page(s, web_msg=note)
         if self.path == "/history-keep":
             try:
                 set_history_keep(f.get("days", ""), f.get("kb", ""))
@@ -4971,7 +5221,7 @@ TLS_LOCK = threading.Lock()
 
 
 def tls_sig():
-    return tuple(os.stat(p).st_mtime_ns if os.path.exists(p) else 0 for p in (SRV_CRT, CA_CRT, CA_NEXT_CRT, CA_OLD_CRT))
+    return tuple(os.stat(p).st_mtime_ns if os.path.exists(p) else 0 for p in (SRV_CRT, WEB_CRT, WEB_KEY, CA_CRT, CA_NEXT_CRT, CA_OLD_CRT))
 
 
 def key_context():
@@ -4984,9 +5234,21 @@ def key_context():
     return c
 
 
-def admin_context():
+def admin_context(fallback=True):
+    """The web UI's TLS context: your own certificate if both files are there, else the key server's own. At start
+    (fallback) a pair that won't load is logged and the key server's own used; on a later change it raises, so
+    refresh_tls keeps serving the previous pair (also while a new pair is half written: new key, old certificate)."""
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     c.minimum_version = ssl.TLSVersion.TLSv1_2   # browsers
+    if web_has():   # your own certificate (Global settings, Web UI certificate, or WEB_CERT)
+        try:
+            c.load_cert_chain(WEB_CRT, WEB_KEY)
+            return c
+        except (ssl.SSLError, OSError) as e:
+            if not fallback:
+                raise
+            log(f"WARNING: could not load the web UI certificate {WEB_CRT} with {WEB_KEY} "
+                f"({getattr(e, 'reason', None) or e}); serving the key server's own until it is fixed")
     c.load_cert_chain(SRV_CRT, SRV_KEY)
     return c
 
@@ -5003,16 +5265,24 @@ def refresh_tls():
         try:
             for srv, make in SERVERS:
                 srv.ctx = make()
-            TLS_STATE["sig"] = sig
-        except (ssl.SSLError, OSError) as e:
-            log(f"could not load the new certificates ({e}); still serving the previous ones")
+        except (ssl.SSLError, OSError) as e:   # tried again once the files change (no log line per connection)
+            log(f"could not load the new certificates ({getattr(e, 'reason', None) or e}); still serving the previous ones")
+        TLS_STATE["sig"] = sig
 
 
 def renew_cert():
-    """Daily: the CA rollover, and the server certificate before it expires."""
+    """Daily: the CA rollover, and the server certificate before it expires; a warning while your own web UI
+    certificate is about to expire (it is never replaced on its own)."""
     ca_rollover()
     ensure_server_cert()
     refresh_tls()
+    try:
+        own, info = web_cert()
+        if own and info["days"] <= 14:
+            log(f"WARNING: your web UI certificate {'has expired' if info['days'] < 0 else 'expires in %d days' % info['days']}"
+                f" ({info['end']}): upload a new one (Global settings, Web UI certificate) or keyserver web-cert remove")
+    except (Fail, OSError, StopIteration):
+        pass
 
 
 def cmd_serve():
@@ -5024,6 +5294,7 @@ def cmd_serve():
     ensure_ca()
     ensure_admin_password()
     drop_privileges()
+    migrate_web_pem()
     ca_rollover()
     ensure_server_cert()
     bind = os.environ.get("BIND", "0.0.0.0")
@@ -5039,7 +5310,7 @@ def cmd_serve():
     SERVERS.append((srv, key_context))
     if aport:
         admin = TLSServer((bind, aport), AdminHandler, admin_ctx, allowed, quiet_tls=True)
-        SERVERS.append((admin, admin_context))
+        SERVERS.append((admin, lambda: admin_context(fallback=False)))
         threading.Thread(target=admin.serve_forever, daemon=True).start()
 
     def sweep():   # approval requests that run out are logged when they do
@@ -5090,6 +5361,14 @@ def cmd_serve():
     log(f"API on port {port} (TLS 1.3, client certificates); web UI on port {aport or 'off'} (password); "
         f"{len(client_names())} server(s); clients use {show_addr()}"
         + (f"; ALLOWED_IPS {', '.join(map(str, allowed))}" if allowed else ""))
+    if aport and (WEB_EXTERNAL or web_has()):
+        try:
+            own, info = web_cert()
+            which = cert_line(info) if own else "the key server's own"
+            log(f"web UI certificate: {which}"
+                + (f" (from WEB_CERT {WEB_CRT}{'' if own else ', not there yet'})" if WEB_EXTERNAL else " (your own)"))
+        except (Fail, OSError, StopIteration) as e:
+            log(f"web UI certificate: can't read {WEB_CRT} ({e})")
     if vault_on():
         log("LOCKED: a key server passphrase is set, so Unraid servers get nothing until it is unlocked on the web UI")
     srv.serve_forever()
@@ -5153,9 +5432,15 @@ def main(argv):
         secret = read_secret("New web UI password")
     elif cmd in ("discord-token", "telegram-token") and not args:
         secret = read_secret(f"{cmd.split('-')[0].title()} bot token", twice=False)
+    elif cmd == "web-cert" and args and args != ["remove"]:
+        try:
+            secret = b"".join(sys.stdin.buffer.read() if a == "-" else open(a, "rb").read() for a in args)
+        except OSError as e:
+            die(f"can't read {e.filename}: {e.strerror}")
     elif cmd == "slack-token" and not args:
         secret = (read_secret("Slack bot token (xoxb-)", twice=False), read_secret("Slack app-level token (xapp-)", twice=False))
     drop_privileges()
+    migrate_web_pem()
     ensure_ca()
     try:
         if cmd == "add" and len(args) == 1:
@@ -5333,6 +5618,25 @@ def main(argv):
             print(f"New temporary web UI password: {pw}")
             print("keyserver: everyone is logged out. Set your own under Admin password, or a new temporary one "
                   "is made at the next start.", file=sys.stderr)
+        elif cmd == "server-cert" and args in ([], ["renew"]):
+            if args:
+                ensure_server_cert(force=True)
+                print("keyserver: new server certificate made; the running key server serves it from its next "
+                      "connection", file=sys.stderr)
+            with open(SRV_CRT, "rb") as f:
+                print(f"API port: the key server's own: {cert_line(cert_info(f.read()))}")
+            own, info = web_cert()
+            print(f"web UI: {'your own: ' + cert_line(info) if own else 'the same as the API port'}")
+        elif cmd == "web-cert" and args == ["remove"]:
+            print("keyserver: " + ("the web UI serves the key server's own certificate again" if clear_web_cert("command line")
+                                   else "the web UI already serves the key server's own certificate"), file=sys.stderr)
+        elif cmd == "web-cert" and args:
+            info = set_web_cert(secret, "command line")
+            print(f"keyserver: the web UI now serves your certificate: {cert_line(info)}", file=sys.stderr)
+            missing = [n for n in configured_names() if not name_covered(n, info["names"])]
+            if missing:
+                print(f"keyserver: note: it doesn't name {', '.join(missing)} (SERVER_NAMES): a browser opening the web UI "
+                      "by that name will warn", file=sys.stderr)
         elif cmd == "ca" and not args:
             sys.stdout.write(ca_bundle())
         elif cmd == "ca-lifetime" and len(args) <= 1:

@@ -36,6 +36,7 @@ library and the `openssl` CLI only.
   - session cookie: Secure, HttpOnly, SameSite=Strict; 30 minutes idle, 8 hours at most
   - CSRF token on every form
   - strict Content-Security-Policy, no framing
+  - the key server's own certificate, or yours (Global settings, *Web UI certificate*; see *Certificates*)
 - **Least privilege:** runs as uid 10001, also for `docker exec` commands. `ALLOWED_IPS` drops other
   addresses before TLS. Rate limits apply.
 - Every request is logged with client name and IP, refusals included. Passphrases, keys and pairing codes
@@ -77,7 +78,7 @@ Until you set your own web UI password, a new temporary one is made at **every s
 log (`docker logs remote-keyfile-keyserver`, or the log in Unraid's Docker tab). Set your own under
 *Settings*, or with `docker exec -it remote-keyfile-keyserver keyserver set-admin-password`. From then on it
 is kept, and nothing is printed. The certificate is from the key server's own CA, so the browser warns about
-it once.
+it once; to avoid that, give the web UI your own certificate (see *Certificates* below).
 
 ## Add an Unraid server
 
@@ -236,6 +237,53 @@ notifies *Key server paused*, and asks again on Fetch or its next start. The car
 now*; a timed pause ends on its own and survives a restart. From the command line: `keyserver pause tower 30m`
 (`2h`, `1d`, `indefinitely`), `keyserver pause tower` (show), `keyserver resume tower`.
 
+**Certificates.** The key server serves two ports, each with a certificate:
+
+- **API port** (8443, the Unraid servers): always the key server's own, signed by its CA, for the names in
+  `SERVER_NAMES`. It renews on its own 30 days before it expires (825 days), and whenever `SERVER_NAMES`
+  changes. The Unraid servers trust the CA, not this certificate, so a new one changes nothing for them. To
+  make a new key and certificate now (say, after a copy of `/data` leaked):
+
+  ```bash
+  docker exec remote-keyfile-keyserver keyserver server-cert          # show both certificates
+  docker exec remote-keyfile-keyserver keyserver server-cert renew    # new key and certificate for the API port, now
+  ```
+
+- **Web UI** (8444, your browser): the same certificate by default, which browsers don't know, so they warn.
+  To serve your own (from your own CA, or a public one such as Let's Encrypt) for the name you open it by:
+  Global settings, **Web UI certificate**: choose the *Certificate* file (with its intermediates; Let's Encrypt:
+  `fullchain.pem`) and the *Private key* file (without a passphrase; `privkey.pem`), and *Use this certificate*.
+  Or from the command line:
+
+  ```bash
+  docker cp fullchain.pem remote-keyfile-keyserver:/tmp/ && docker cp privkey.pem remote-keyfile-keyserver:/tmp/
+  docker exec remote-keyfile-keyserver keyserver web-cert /tmp/fullchain.pem /tmp/privkey.pem
+  cat fullchain.pem privkey.pem | docker exec -i remote-keyfile-keyserver keyserver web-cert -   # or from stdin
+  docker exec remote-keyfile-keyserver keyserver web-cert remove      # back to the key server's own
+  ```
+
+  It is checked first (the key must match, it must not have expired, and it must load) and kept as
+  `/data/web/fullchain.pem` and `/data/web/privkey.pem` (mode 600). The running key server serves it from the
+  next connection: no restart. It warns
+  when the certificate doesn't name the address you use. Your certificate is never renewed by the key
+  server: upload the new one in time (the log warns daily in its last 14 days; the page shows the date). The
+  API port is unaffected, so the Unraid servers never see it.
+
+- **Kept up to date for you:** set `WEB_CERT` to a certificate another container writes, such as
+  [docker-certwarden-pull](https://github.com/maxandcheeses/docker-certwarden-pull), which pulls it from Cert
+  Warden on a schedule as `fullchain.pem` and `privkey.pem`:
+
+  ```yaml
+      environment:
+        WEB_CERT: /web-cert/fullchain.pem   # its key: WEB_KEY, by default privkey.pem beside it
+      volumes:
+        - ./web-cert:/web-cert:ro    # the folder that container writes (the folder, not the files)
+  ```
+
+  Each new pair is served from the next connection; while one file is new and the other not yet, the previous
+  pair stays in use. While they are missing or can't be loaded at start, the key server serves its own and logs why. The page then shows the certificate and where it comes from, without the upload, and
+  `keyserver web-cert` refuses: change it where it comes from.
+
 **Changed the array passphrase?** The passphrase is encrypted to the Unraid server's key, so a new one needs a
 new key and certificate: use *New passphrase* (or `--replace`) and pair that server again (*Re-pair* in the
 plugin). Its old certificate stops working at once.
@@ -257,6 +305,7 @@ Any password change logs out every other web UI session.
 | `PUBLIC_URL` | `https://<first name>:<PORT>` | the address shown to users and put in bundles, if a port is mapped differently |
 | `PORT` / `ADMIN_PORT` | 8443 / 8444 | API port (what the plugin calls *API port*) and web UI port. They must differ: separate listeners, and neither serves the other's paths. `ADMIN_PORT=0` turns the web UI off (the command line still works) |
 | `APPROVAL_MINUTES` | 30 | how long a request for unlock approval waits, for servers that haven't set their own *Wait for approval* |
+| `WEB_CERT`, `WEB_KEY` | | the web UI's own certificate (the full chain, PEM) and its private key (default: `privkey.pem` beside `WEB_CERT`), kept up to date by something else, such as [docker-certwarden-pull](https://github.com/maxandcheeses/docker-certwarden-pull). Mount their folder read-only; the key server serves each new pair from its next connection, uses its own certificate while they are missing, and its page only shows them (no upload). Unset: uploads, kept in `/data/web/` |
 | `ALLOWED_IPS` | any | comma-separated addresses or CIDRs allowed to connect (both ports) |
 | `ADMIN_PASSWORD_FILE` | | initial web UI password from a file, instead of a generated one |
 | `RATE_LIMIT` | 10 | passphrase requests per minute per IP |

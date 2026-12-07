@@ -193,7 +193,8 @@ API on port 8443 (TLS 1.3, client certificates); web UI on port 8444 (password);
 
 1. Open `https://192.168.1.50:8444` (note **https**).
 2. Your browser warns that the certificate isn't trusted. That's expected: the key server makes its own.
-   Continue (in Chrome: *Advanced*, *Proceed*).
+   Continue (in Chrome: *Advanced*, *Proceed*). To stop the warning, give the web UI your own certificate
+   later (Global settings, *Web UI certificate*; see the key server's README).
 3. Log in with the password from the log.
 4. *Settings*, **Admin password**: set your own (10 characters or more). Until you do, a new temporary one
    is made at every restart.

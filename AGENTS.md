@@ -207,6 +207,16 @@ It follows the style guide's tokens and patterns, in its own `CSS` (it has no Un
 `details` elements; anything that can't be undone asks first with the page's dialog (`data-confirm`, `data-title`,
 `data-verb` on the form): the button says the verb, Escape cancels, no Y / N keys (those are for browse lists).
 
+Certificates: the API port always serves `SRV_CRT` (from the CA, for `SERVER_NAMES`; `ensure_server_cert`, `force`
+for `keyserver server-cert renew`); the plugin pins the CA, so never let anything else serve there. The web UI serves
+`WEB_CRT` + `WEB_KEY` (your own, `fullchain.pem` + `privkey.pem`: uploads in `WEB_DIR`, checked by `set_web_cert`, which
+replaces the key first) when both exist (`web_has`), else `SRV_CRT`. All are in `tls_sig`, so `refresh_tls` picks up a
+change on the next connection; `admin_context(fallback=False)` there raises on a pair that won't load (a half-written
+pair: new key, old certificate), so the previous context stays until the files change again. At start it falls back
+to `SRV_CRT` (logged), so a bad pair never stops the web UI. `WEB_CERT` (and `WEB_KEY`) name files kept up to date
+outside (docker-certwarden-pull, `WEB_EXTERNAL`): upload and remove then refuse, the page only shows them. An older
+combined `/data/web.pem` is split by `migrate_web_pem` at start.
+
 The temporary admin password printed in the container log (`ensure_admin_password`) is a deliberate,
 documented trade-off for an easy first login: keep it, and keep it the only secret ever logged. Its README
 note is under Security in `keyserver/README.md`.
