@@ -156,6 +156,11 @@ def slack_api(h, method, b):
     if method == "chat.postEphemeral":
         slack_eph.append(b)
         return {"ok": True}
+    if method == "conversations.open":   # a direct message: D + the member ID
+        u = b.get("users", "")
+        return {"ok": True, "channel": {"id": "D" + u[1:]}} if u in SLACK_USERS else {"ok": False, "error": "user_not_found"}
+    if method == "users.list":
+        return {"ok": True, "members": list(SLACK_USERS.values())}
     if method == "conversations.members":
         return {"ok": True, "members": list(SLACK_USERS)}
     if method == "users.info":
@@ -183,6 +188,8 @@ def tg_api(h, tok, method, b):
                     return 200, {"ok": True, "result": ups}
                 tg_cond.wait(max(0.05, deadline - time.time()))
     if method == "sendMessage":
+        if str(b.get("chat_id")) == "999999":   # someone who never pressed Start
+            return 403, {"ok": False, "error_code": 403, "description": "Forbidden: bot can't initiate conversation with a user"}
         with lock:
             nxt[0] += 1
             m = {"message_id": nxt[0] % 10 ** 9, "chat": {"id": int(b["chat_id"])}, "text": b.get("text", ""),
@@ -243,6 +250,8 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/api/v10/users/@me":
             return self.reply(200, self.bot)
+        if u.path == "/api/v10/users/@me/guilds":
+            return self.reply(200, [{"id": "500000000000000001", "name": "smoke"}])
         m = re.fullmatch(r"/api/v10/channels/(\d+)/messages", u.path)
         if m:
             after, before = int(q.get("after", 0)), int(q.get("before", 10 ** 20))
@@ -300,6 +309,11 @@ class H(BaseHTTPRequestHandler):
                     "from": {"id": int(b["user"]), "is_bot": False, "first_name": b.get("name", "someone"), "username": b.get("name")}}})
                 tg_cond.notify_all()
             return self.reply(200, {"queued": True})
+        if self.path == "/api/v10/users/@me/channels":   # a direct message channel: 9 + the user's ID
+            uid = self.body().get("recipient_id", "")
+            if uid == "400000000000000999":   # shares no server with the bot
+                return self.reply(403, {"message": "Cannot send messages to this user", "code": 50007})
+            return self.reply(200, {"id": "9" + uid, "type": 1}) if uid.isdigit() else self.reply(400, {"message": "Invalid Form Body"})
         m = re.fullmatch(r"/api/v10/channels/(\d+)/messages", self.path)
         if m:
             b = self.body()

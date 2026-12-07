@@ -20,6 +20,12 @@ library and the `openssl` CLI only.
   certificate's serial: no plaintext, no private key, no certificate.
   - So changing a passphrase makes a new certificate, which you install on that Unraid server.
   - So stealing `/data` gives no passphrases.
+- **Optional key server passphrase** (Global settings): the stored ciphertext is sealed once more with a key
+  derived from a passphrase you choose (scrypt, then AES-256 and HMAC-SHA256; only its salt and a check value are
+  stored). The key is held in memory only, so after every restart the key server is **locked** until you unlock
+  it on the web page; meanwhile Unraid servers are told it is locked and keep waiting (up to their unlock wait).
+  A copy of `/data` plus a stolen flash drive then still opens nothing. Forget it, and every server needs New
+  passphrase and re-pairing. `keyserver add` asks for it too.
 - **Mutual TLS 1.3** on the key port. Only certificates this server issued, and still holds the serial of,
   get an answer. Unraid checks the server against the same CA.
 - **Pairing** takes two one-time codes, one made by each side (80 bits each). The waiting bundle is stored and sent encrypted (PBKDF2, 600,000
@@ -30,6 +36,7 @@ library and the `openssl` CLI only.
   - session cookie: Secure, HttpOnly, SameSite=Strict; 30 minutes idle, 8 hours at most
   - CSRF token on every form
   - strict Content-Security-Policy, no framing
+  - the key server's own certificate, or yours (Global settings, *Web UI certificate*; see *Certificates*)
 - **Least privilege:** runs as uid 10001, also for `docker exec` commands. `ALLOWED_IPS` drops other
   addresses before TLS. Rate limits apply.
 - Every request is logged with client name and IP, refusals included. Passphrases, keys and pairing codes
@@ -71,7 +78,7 @@ Until you set your own web UI password, a new temporary one is made at **every s
 log (`docker logs remote-keyfile-keyserver`, or the log in Unraid's Docker tab). Set your own under
 *Settings*, or with `docker exec -it remote-keyfile-keyserver keyserver set-admin-password`. From then on it
 is kept, and nothing is printed. The certificate is from the key server's own CA, so the browser warns about
-it once.
+it once; to avoid that, give the web UI your own certificate (see *Certificates* below).
 
 ## Add an Unraid server
 
@@ -95,7 +102,8 @@ docker exec remote-keyfile-keyserver keyserver approval tower on          # each
 docker exec remote-keyfile-keyserver keyserver approval-wait unlock 60    # how long passphrase requests wait (default 30 min)
 docker exec remote-keyfile-keyserver keyserver approval-wait renewal 600  # how long renewal requests wait (default 240 min)
 docker exec remote-keyfile-keyserver keyserver approval-wait tower unlock 120   # one server's own wait (default: the above)
-docker exec remote-keyfile-keyserver keyserver poll-every renewal 60     # how often a waiting plugin asks again (default 10 s)
+docker exec remote-keyfile-keyserver keyserver poll-every renewal 1h     # how often a waiting plugin asks again (default 10 s;
+                                                                         # unlock up to 600 s, renewal up to 24h)
 docker exec remote-keyfile-keyserver keyserver approvals                  # requests waiting; then approve NAME / deny NAME
 docker exec remote-keyfile-keyserver keyserver ca-rollover                # start a CA rollover now (normally automatic)
 docker exec -it remote-keyfile-keyserver keyserver add tower --expires 2y # certificate expiry: 1y (default), 2y, 18m, 90d...
@@ -124,8 +132,7 @@ sections:
   *Approve in* (this web page, Discord, Slack, Telegram: any of them, at least one) and its own *Wait for approval*
   (unlock 30 minutes and renewal 240 to start with; the defaults are under Global settings, *Approval*).
 - One section per chat ticked by either: its channel, who can approve, and optionally *Renewal requests* in a
-  different channel (with its own approvers).
-- *Messages*: when to delete the bots' messages.
+  different channel (with its own approvers), and when to delete that bot's messages (or delete them now).
 
 Settings for the whole key server are in the *Global settings* tab, next to *Unraid servers* at the top of the page.
 
@@ -180,9 +187,19 @@ right-click, *Copy Channel ID*; Slack: the channel's ID, under its name, *About*
 row; for Discord and Slack, ticking people in the list of the channel's members adds them). *Send a test message*
 checks the channel and people as typed, without saving them.
 
-To keep channels tidy, *Delete the bots' messages after* (never, 1 minute after it's answered, 1 hour, 1 day,
+**Direct messages** instead of a channel: set *Send requests to* to *Each approver, in a direct message* and list
+the approvers. Each gets the request in a private message from the bot, with its own buttons; the first answer
+counts, and everyone else's copy then shows the outcome without buttons. A test message, or a request, that can't
+reach someone is logged with the reason (and *Send a test message* names who didn't get it). What each service needs:
+- **Discord:** the person shares a Discord server with the bot, and allows direct messages from that server's members.
+- **Slack:** the bot scope `im:write` (reinstall the app after adding it), and *App Home*, *Messages Tab* on. With
+  no channel, the list of people to tick is the workspace's (`users:read`).
+- **Telegram:** each person first opens the bot and presses *Start* (a bot can't write to someone first); the
+  chat ID of a private chat is their user ID.
+
+To keep channels tidy, each chat's *Delete the bot's messages after* (never, 1 minute after it's answered, 1 hour, 1 day,
 7 or 30 days, or a custom number of minutes; checked every minute) removes the bots' own messages, counted from
-when a request was answered or ended, and *Delete the bots' messages now* clears them at once. An open request's
+when a request was answered or ended, and its *Delete the bot's messages now* clears them at once. An open request's
 message always stays, and so do people's messages.
 
 ```bash
@@ -190,10 +207,11 @@ docker exec -i remote-keyfile-keyserver keyserver discord-token        # paste t
 docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789              # anyone in the channel
 docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789 111...,222...  # only these users
 docker exec remote-keyfile-keyserver keyserver chat tower telegram -1001234567890 --renew          # renewals in another chat
+docker exec remote-keyfile-keyserver keyserver chat tower slack dm U012ALICE,U034BOB               # a direct message to each
 docker exec remote-keyfile-keyserver keyserver approve-in tower unlock web,discord                 # where each kind is approved
 docker exec remote-keyfile-keyserver keyserver approve-in tower renewal telegram
 docker exec remote-keyfile-keyserver keyserver chat-test tower discord     # ... chat tower discord off: stop
-docker exec remote-keyfile-keyserver keyserver chat-keep tower 60          # chat-clear tower: delete now
+docker exec remote-keyfile-keyserver keyserver chat-keep tower 60 slack    # chat-clear tower slack: delete now (no chat: every chat)
 ```
 
 **The CA rolls over on its own.** The CA lasts 20 years (Global settings, *Lifetime of new CAs*, 2 to 50; or
@@ -205,6 +223,66 @@ encrypted to each server's own key, not to the CA. The Servers page shows the st
 it yet; a server that stays offline for the whole rollover has to pair again. To roll over earlier, use
 *Start rollover now* under Global settings (or `keyserver ca-rollover`): it runs the same way, and the new CA lasts
 the configured lifetime. *Switch now* (`--switch`) doesn't wait for the servers that haven't collected it.
+
+**Key server passphrase.** Global settings, *Key server passphrase*: *Turn on* seals every stored passphrase
+with it; *Change it*, *Lock now* and *Turn it off* are there too. After a restart a red banner on every page asks
+for it (*Unlock*); 5 wrong tries lock out that address for 15 minutes. Until then each Unraid server that asks
+logs and notifies *Key server locked* and keeps asking, so one that booted at the same time (a power cut) gets
+its passphrase as soon as you unlock. A server that waits longer than its unlock wait gives up (*Fetch* later).
+
+**Pause a server.** *Pause* on a server's card refuses that Unraid server's requests for 5, 10 or 30 minutes, 1 or
+12 hours, a custom time (up to 365 days), or until resumed; other servers are unaffected. Its requests (passphrase,
+check, renewal) are answered "paused", and its plugin stops asking for that start instead of retrying: it logs and
+notifies *Key server paused*, and asks again on Fetch or its next start. The card shows until when, with *Resume
+now*; a timed pause ends on its own and survives a restart. From the command line: `keyserver pause tower 30m`
+(`2h`, `1d`, `indefinitely`), `keyserver pause tower` (show), `keyserver resume tower`.
+
+**Certificates.** The key server serves two ports, each with a certificate:
+
+- **API port** (8443, the Unraid servers): always the key server's own, signed by its CA, for the names in
+  `SERVER_NAMES`. It renews on its own 30 days before it expires (825 days), and whenever `SERVER_NAMES`
+  changes. The Unraid servers trust the CA, not this certificate, so a new one changes nothing for them. To
+  make a new key and certificate now (say, after a copy of `/data` leaked):
+
+  ```bash
+  docker exec remote-keyfile-keyserver keyserver server-cert          # show both certificates
+  docker exec remote-keyfile-keyserver keyserver server-cert renew    # new key and certificate for the API port, now
+  ```
+
+- **Web UI** (8444, your browser): the same certificate by default, which browsers don't know, so they warn.
+  To serve your own (from your own CA, or a public one such as Let's Encrypt) for the name you open it by:
+  Global settings, **Web UI certificate**: choose the *Certificate* file (with its intermediates; Let's Encrypt:
+  `fullchain.pem`) and the *Private key* file (without a passphrase; `privkey.pem`), and *Use this certificate*.
+  Or from the command line:
+
+  ```bash
+  docker cp fullchain.pem remote-keyfile-keyserver:/tmp/ && docker cp privkey.pem remote-keyfile-keyserver:/tmp/
+  docker exec remote-keyfile-keyserver keyserver web-cert /tmp/fullchain.pem /tmp/privkey.pem
+  cat fullchain.pem privkey.pem | docker exec -i remote-keyfile-keyserver keyserver web-cert -   # or from stdin
+  docker exec remote-keyfile-keyserver keyserver web-cert remove      # back to the key server's own
+  ```
+
+  It is checked first (the key must match, it must not have expired, and it must load) and kept as
+  `/data/web/fullchain.pem` and `/data/web/privkey.pem` (mode 600). The running key server serves it from the
+  next connection: no restart. It warns
+  when the certificate doesn't name the address you use. Your certificate is never renewed by the key
+  server: upload the new one in time (the log warns daily in its last 14 days; the page shows the date). The
+  API port is unaffected, so the Unraid servers never see it.
+
+- **Kept up to date for you:** set `WEB_CERT` to a certificate another container writes, such as
+  [docker-certwarden-pull](https://github.com/maxandcheeses/docker-certwarden-pull), which pulls it from Cert
+  Warden on a schedule as `fullchain.pem` and `privkey.pem`:
+
+  ```yaml
+      environment:
+        WEB_CERT: /web-cert/fullchain.pem   # its key: WEB_KEY, by default privkey.pem beside it
+      volumes:
+        - ./web-cert:/web-cert:ro    # the folder that container writes (the folder, not the files)
+  ```
+
+  Each new pair is served from the next connection; while one file is new and the other not yet, the previous
+  pair stays in use. While they are missing or can't be loaded at start, the key server serves its own and logs why. The page then shows the certificate and where it comes from, without the upload, and
+  `keyserver web-cert` refuses: change it where it comes from.
 
 **Changed the array passphrase?** The passphrase is encrypted to the Unraid server's key, so a new one needs a
 new key and certificate: use *New passphrase* (or `--replace`) and pair that server again (*Re-pair* in the
@@ -227,6 +305,7 @@ Any password change logs out every other web UI session.
 | `PUBLIC_URL` | `https://<first name>:<PORT>` | the address shown to users and put in bundles, if a port is mapped differently |
 | `PORT` / `ADMIN_PORT` | 8443 / 8444 | API port (what the plugin calls *API port*) and web UI port. They must differ: separate listeners, and neither serves the other's paths. `ADMIN_PORT=0` turns the web UI off (the command line still works) |
 | `APPROVAL_MINUTES` | 30 | how long a request for unlock approval waits, for servers that haven't set their own *Wait for approval* |
+| `WEB_CERT`, `WEB_KEY` | | the web UI's own certificate (the full chain, PEM) and its private key (default: `privkey.pem` beside `WEB_CERT`), kept up to date by something else, such as [docker-certwarden-pull](https://github.com/maxandcheeses/docker-certwarden-pull). Mount their folder read-only; the key server serves each new pair from its next connection, uses its own certificate while they are missing, and its page only shows them (no upload). Unset: uploads, kept in `/data/web/` |
 | `ALLOWED_IPS` | any | comma-separated addresses or CIDRs allowed to connect (both ports) |
 | `ADMIN_PASSWORD_FILE` | | initial web UI password from a file, instead of a generated one |
 | `RATE_LIMIT` | 10 | passphrase requests per minute per IP |

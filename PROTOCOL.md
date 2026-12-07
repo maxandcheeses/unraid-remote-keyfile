@@ -32,6 +32,18 @@ by copy and paste, or by a pairing code.
 
 ## Endpoints (one HTTPS port, default 8443, TLS 1.3 only)
 
+**Locked.** A key server with a passphrase set (see its README) is locked after every restart until someone
+unlocks it. Meanwhile every mutual-TLS request is answered `503` `application/json`
+`{"locked": true, "message": "...", "expires_in": <seconds to keep waiting>, "retry_after": <seconds>}` with
+`X-Remote-Keyfile-Locked: 1`, before the pause and rate-limit checks. A client keeps asking every `retry_after`
+seconds for up to `expires_in` (counted from the first such answer); it is not a failure to reach the server.
+
+**Paused.** While a client is paused on the key server (*Pause* on its card, or `keyserver pause NAME`), every
+mutual-TLS request it makes is answered `503` with a body starting `paused: ` and `X-Remote-Keyfile-Paused: <epoch
+seconds the pause ends, 0 = until resumed>` (plus `Retry-After` for a timed pause), right after its certificate is
+recognised. A client must treat it as final for the current attempt: stop retrying (boot fetch, Fetch, renewal) and
+say so; the next attempt (Fetch, the next start, the daily check) asks again. Pairing pickups are never paused.
+
 ### Requests: `POST /v1/requests`, then `GET /v1/requests/<token>`
 
 How a client gets its passphrase (`kind=unlock`) or a renewed certificate (`kind=renew`). Both work the same way:
@@ -63,8 +75,9 @@ has to come from the address that made it.
 
 Each kind has its own wait for approval, set on the key server (by default 30 minutes for unlock, 240 for a
 renewal). `expires_in` always says what is left, and the client keeps polling exactly that long; `retry_after` says
-how many seconds to wait between polls: set per kind on the key server (10 by default, 1 to 600); the plugin
-accepts 1 to 600, else uses its own 10. A 200, 403, 410
+how many seconds to wait between polls: set per kind on the key server (10 by default; 1 to 600 for unlock, up to
+86400, a day, for a renewal, which has days left and stays collectable once approved); the plugin accepts 1 to
+86400 (plugins before 2026.12.06: 1 to 600), else uses its own 10. A 200, 403, 410
 or 404 ends the request: the next fetch makes a new one. Polls of a live token don't count against the rate
 limit. `GET /v1/check` reports `"requests": 1` on key servers that have this; older ones answer 404 or 405 to
 the POST, and the client then uses the calls below.

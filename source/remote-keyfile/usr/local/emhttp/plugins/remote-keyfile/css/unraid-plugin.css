@@ -128,7 +128,6 @@
 #remote-keyfile .rk-table th, #remote-keyfile .rk-table td { padding: 3px 14px 3px 0; text-align: left; font-weight: normal; border: 0; background: none; vertical-align: middle; }
 #remote-keyfile .rk-table th { color: #888; font-size: 0.9em; }
 #remote-keyfile .rk-table td.rk-c, #remote-keyfile .rk-table th.rk-c { text-align: center; }
-#remote-keyfile .rk-table tr.rk-grp td { font-weight: bold; padding-top: 0.7em; }
 /* Unraid's theme sets white-space: nowrap on table cells: long text (a file name) needs a wrapper to wrap. */
 #remote-keyfile .rk-table tr.rk-tool td { border-top: 1px dashed rgba(128,128,128,0.4); padding-top: 6px; }   /* a catch-all or tool row, set apart at the bottom */
 #remote-keyfile .rk-table .rk-wrap { display: inline-block; max-width: 17em; white-space: normal; overflow-wrap: anywhere; }

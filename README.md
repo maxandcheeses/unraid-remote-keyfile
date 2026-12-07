@@ -193,7 +193,8 @@ API on port 8443 (TLS 1.3, client certificates); web UI on port 8444 (password);
 
 1. Open `https://192.168.1.50:8444` (note **https**).
 2. Your browser warns that the certificate isn't trusted. That's expected: the key server makes its own.
-   Continue (in Chrome: *Advanced*, *Proceed*).
+   Continue (in Chrome: *Advanced*, *Proceed*). To stop the warning, give the web UI your own certificate
+   later (Global settings, *Web UI certificate*; see the key server's README).
 3. Log in with the password from the log.
 4. *Settings*, **Admin password**: set your own (10 characters or more). Until you do, a new temporary one
    is made at every restart.
@@ -261,7 +262,7 @@ request until someone presses **Approve** there. The worker keeps asking every 1
 the key server says its request waits (30 minutes by default; set there, also per server), and sends a
 *Waiting for approval* notification. **Deny**, or nobody answering in time, ends it like a failure. Approval covers one fetch, within 10 minutes. A newer request
 from the same server revokes the open one. Requests can also be posted in **Discord**, **Slack** or **Telegram**,
-in a channel per server, with Approve and Deny buttons (see the key server's README). It makes a stolen flash drive useless on its own, at
+in a channel per server or as a direct message to each approver, with Approve and Deny buttons (see the key server's README). It makes a stolen flash drive useless on its own, at
 the cost of an unattended start after a power cut.
 
 Failures (key server unreachable, certificate refused, wrong passphrase, array not started) send an Unraid
