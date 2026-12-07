@@ -31,8 +31,9 @@ client) and the encrypted passphrase. A web UI (ADMIN_PORT) and this command lin
   keyserver approvals             requests waiting for approval
   keyserver approval-wait [unlock|renewal] [MIN]   the default wait for approval, for servers without their own (30 for
                                     unlock, 240 for renewal, 1 to 2880, i.e. 48 hours); the plugin is told and waits as long
-  keyserver poll-every [unlock|renewal] [SECONDS]   how often a plugin waiting for approval asks again (10, 1 to 600);
-                                    told to it in every reply
+  keyserver poll-every [unlock|renewal] [EVERY]   how often a plugin waiting for approval asks again (10 s; 30, 30s,
+                                    10m or 24h: passphrase requests up to 600 s, renewals up to 24 hours); told to it in
+                                    every reply
   keyserver approval-wait NAME [unlock|renewal] MIN|default   the same for one server (default: the key server's)
   keyserver approve NAME [passphrase|renewal]   let NAME fetch its passphrase once, within 10 minutes, or collect
                                     its renewed certificate; which one only matters when both wait
@@ -44,16 +45,24 @@ client) and the encrypted passphrase. A web UI (ADMIN_PORT) and this command lin
   keyserver approve-in NAME unlock|renewal PLACES   where NAME's requests of that kind are approved: a comma list of
                                        web, discord, slack, telegram
   keyserver chat NAME SERVICE CHANNEL [USER,...] [--renew]   post NAME's requests in that channel of SERVICE (discord,
-                                       slack, telegram); only those users may approve, if given. --renew: a channel
-                                       for its renewal requests only. CHANNEL "off" stops it
-  keyserver chat-test NAME SERVICE   post a test message in NAME's channel of SERVICE
-  keyserver chat-keep NAME MINUTES   delete the bots' messages for NAME that many minutes after they are answered
-                                       (0: never; 1: right after the answer)
-  keyserver chat-clear NAME          delete the bots' messages for NAME now (open requests stay)
+                                       slack, telegram); only those users may approve, if given. CHANNEL "dm": send
+                                       each of those users a direct message instead (the first answer counts).
+                                       --renew: a channel (or dm USERS) for its renewal requests only. "off" stops it
+  keyserver chat-test NAME SERVICE   post a test message in NAME's channel of SERVICE (or each approver's DMs)
+  keyserver chat-keep NAME MINUTES [SERVICE]   delete the bots' messages for NAME that many minutes after they are
+                                       answered (0: never; 1: right after the answer), in SERVICE's chat or in every chat
+  keyserver chat-clear NAME [SERVICE]   delete the bots' messages for NAME now, in SERVICE's chat or in every chat
+                                       (open requests stay)
   keyserver history NAME          NAME's history: requests, approvals (who asked, who decided), settings, pairing
   keyserver history-clear NAME    delete NAME's history
   keyserver history-keep [DAYS KB]   how long (0: no age limit) and how much (KB per server) history is kept
                                     (default 365 days, 1024 KB); older entries are purged daily
+  keyserver pause NAME [DURATION]  refuse NAME's requests for a while: 5m, 30m, 1h, 12h, 2d (up to 365 days), or
+                                    indefinitely (until resume). They are answered 503 "paused", and its plugin stops
+                                    asking for that start or Fetch; other servers are unaffected. Without DURATION: is it paused
+  keyserver resume NAME           answer NAME again now
+  (key server passphrase: set, change, unlock, lock or remove it on the web UI, Global settings; add then also
+                                    asks for it on the command line)
   keyserver remove NAME           remove a server: its certificate is refused from the next connection
   keyserver pending               open pairing codes            keyserver cancel NAME   drop them
   keyserver set-admin-password    set your own web UI password (asked, or read from stdin)
@@ -142,8 +151,7 @@ def expiry_days(v):
 
 
 def ca_days_left(path=CA_CRT):
-    end = openssl("x509", "-in", path, "-noout", "-enddate").decode().strip().removeprefix("notAfter=")
-    return int((ssl.cert_time_to_seconds(end) - time.time()) // 86400)
+    return int((ssl.cert_time_to_seconds(ca_end(path)) - time.time()) // 86400)
 
 
 def ca_end(path=CA_CRT):
@@ -176,6 +184,8 @@ def trusted_cas():
 
 def ca_bundle():
     return "".join(open(p).read() for p in offered_cas())
+
+
 PBKDF2_ITER = 600000
 LOCK = threading.Lock()
 
@@ -355,6 +365,185 @@ def write_private(path, data, mode=0o600):
     os.replace(tmp, path)
     changed()
 
+# Key server passphrase (optional): each server's secret.enc (already RSA-encrypted to that server) is sealed again
+# as secret.sealed, with keys derived from a passphrase only a person knows (scrypt; AES-256-CBC via openssl enc, the
+# key passed through a pipe, then HMAC-SHA256 over the server's name and the ciphertext). vault.json holds only the
+# scrypt salt and parameters and a check value. The derived key lives in this process's memory: after a restart the
+# key server is locked, and answers every Unraid server "locked" (they keep waiting) until someone unlocks it on the web page.
+VAULT = f"{DATA}/vault.json"
+VAULT_KEY = {"k": None}           # 64 bytes while unlocked: 32 to encrypt, 32 to authenticate
+VAULT_N, VAULT_R, VAULT_P = 2 ** 15, 8, 1   # scrypt: 32 MiB, about 0.1 s
+VAULT_MAGIC = b"RKV1"
+LOCKED_LOGGED = {}                # server name -> when a request it made while locked was last logged
+
+
+def vault_on():
+    return os.path.exists(VAULT)
+
+
+def vault_locked():
+    return vault_on() and VAULT_KEY["k"] is None
+
+
+def vault_derive(pw, conf):
+    k = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(conf["salt"]), n=conf["n"], r=conf["r"], p=conf["p"],
+                       maxmem=128 * 1024 * 1024, dklen=64)
+    return k, hmac.new(k[32:], b"remote-keyfile key server passphrase", hashlib.sha256).hexdigest()
+
+
+def vault_key(pw):
+    """The derived key if pw is the key server passphrase, else Fail."""
+    try:
+        conf = json.load(open(VAULT))
+    except (OSError, ValueError):
+        raise Fail("no key server passphrase is set")
+    k, check = vault_derive(pw, conf)
+    if not hmac.compare_digest(check, conf.get("check", "")):
+        raise Fail("wrong key server passphrase")
+    return k
+
+
+def check_vault_passphrase(pw):
+    if len(pw) < 12:
+        raise Fail("the key server passphrase needs 12 or more characters")
+    return pw
+
+
+def seal(name, data, k):
+    ct = openssl("enc", "-e", "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256", "-pass", "file:{0}",
+                 stdin=data, files=[k[:32].hex().encode() + b"\n"])
+    return VAULT_MAGIC + hmac.new(k[32:], name.encode() + b"\0" + ct, hashlib.sha256).digest() + ct
+
+
+def unseal(name, blob, k):
+    tag, ct = blob[len(VAULT_MAGIC):len(VAULT_MAGIC) + 32], blob[len(VAULT_MAGIC) + 32:]
+    if not blob.startswith(VAULT_MAGIC) or \
+            not hmac.compare_digest(tag, hmac.new(k[32:], name.encode() + b"\0" + ct, hashlib.sha256).digest()):
+        raise Fail(f"{name}'s sealed passphrase does not match the key server passphrase")
+    return openssl("enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256", "-pass", "file:{0}",
+                   stdin=ct, files=[k[:32].hex().encode() + b"\n"])
+
+
+def has_secret(name):
+    return any(os.path.exists(f"{cdir(name)}/{f}") for f in ("secret.enc", "secret.sealed"))
+
+
+def load_secret(name):
+    """The RSA ciphertext of name's passphrase (OSError: none stored; Fail: the key server is locked)."""
+    try:
+        return open(f"{cdir(name)}/secret.enc", "rb").read()
+    except FileNotFoundError:
+        pass
+    blob = open(f"{cdir(name)}/secret.sealed", "rb").read()
+    if VAULT_KEY["k"] is None:
+        raise Fail("the key server is locked")
+    return unseal(name, blob, VAULT_KEY["k"])
+
+
+def store_secret(name, enc, k=None):
+    """Keep name's RSA ciphertext: sealed while a key server passphrase is set (k, or the unlocked key)."""
+    d = cdir(name)
+    if vault_on():
+        k = k or VAULT_KEY["k"]
+        if k is None:
+            raise Fail("the key server is locked: unlock it first (Unraid servers page)")
+        write_private(f"{d}/secret.sealed", seal(name, enc, k))
+        for f in ("secret.enc", "secret.sealed.new"):
+            if os.path.exists(f"{d}/{f}"):
+                os.remove(f"{d}/{f}")
+    else:
+        write_private(f"{d}/secret.enc", enc)
+        if os.path.exists(f"{d}/secret.sealed"):
+            os.remove(f"{d}/secret.sealed")
+
+
+def vault_new_conf(pw):
+    conf = {"v": 1, "salt": secrets.token_hex(16), "n": VAULT_N, "r": VAULT_R, "p": VAULT_P}
+    k, conf["check"] = vault_derive(check_vault_passphrase(pw), conf)
+    return k, conf
+
+
+def vault_finish(k):
+    """After a change that stopped half way: secret.sealed.new files sealed with k are kept, others dropped."""
+    for name in client_names():
+        new = f"{cdir(name)}/secret.sealed.new"
+        if os.path.exists(new):
+            try:
+                unseal(name, open(new, "rb").read(), k)
+                os.replace(new, f"{cdir(name)}/secret.sealed")
+            except (Fail, OSError):
+                os.remove(new)
+
+
+def vault_unlock(pw, by):
+    k = vault_key(pw)
+    with LOCK:
+        VAULT_KEY["k"] = k
+        LOCKED_LOGGED.clear()
+        vault_finish(k)
+        bad = []
+        for name in client_names():
+            try:
+                if has_secret(name):
+                    load_secret(name)
+            except (Fail, OSError):
+                bad.append(name)
+    log(f"UNLOCKED: the key server answers Unraid servers again ({by})"
+        + (f"; these servers' passphrases could not be opened: {', '.join(bad)}" if bad else ""))
+    changed()
+    return bad
+
+
+def vault_lock(by):
+    VAULT_KEY["k"] = None
+    log(f"LOCKED: the key server answers Unraid servers only once it is unlocked again ({by})")
+    changed()
+
+
+def vault_enable(pw, by):
+    if vault_on():
+        raise Fail("a key server passphrase is already set: change it instead")
+    k, conf = vault_new_conf(pw)
+    with LOCK:
+        write_private(VAULT, json.dumps(conf))
+        VAULT_KEY["k"] = k
+        for name in client_names():
+            try:
+                enc = open(f"{cdir(name)}/secret.enc", "rb").read()
+            except OSError:
+                continue
+            store_secret(name, enc, k)
+    log(f"key server passphrase set: every server's passphrase is sealed with it; after a restart the key server "
+        f"stays locked until it is unlocked ({by})")
+
+
+def vault_change(old, new, by):
+    k_old = vault_key(old)
+    k, conf = vault_new_conf(new)
+    with LOCK:
+        names = [n for n in client_names() if os.path.exists(f"{cdir(n)}/secret.sealed")]
+        for name in names:   # 1: new copies; 2: the new passphrase; 3: the copies in place (vault_finish if cut short)
+            write_private(f"{cdir(name)}/secret.sealed.new", seal(name, unseal(name, open(f"{cdir(name)}/secret.sealed", "rb").read(), k_old), k))
+        write_private(VAULT, json.dumps(conf))
+        VAULT_KEY["k"] = k
+        vault_finish(k)
+    log(f"key server passphrase changed ({by})")
+
+
+def vault_disable(pw, by):
+    k = vault_key(pw)
+    with LOCK:
+        for name in client_names():
+            try:
+                blob = open(f"{cdir(name)}/secret.sealed", "rb").read()
+            except OSError:
+                continue
+            write_private(f"{cdir(name)}/secret.enc", unseal(name, blob, k))
+            os.remove(f"{cdir(name)}/secret.sealed")
+        os.remove(VAULT)
+        VAULT_KEY["k"] = None
+    log(f"key server passphrase removed: passphrases are no longer sealed, and a restart no longer locks it ({by})")
+
 
 # Live page: open pages hold GET /events (Server-Sent Events) and are told which servers changed. A change in this
 # process wakes them at once (changed()); the command line is another process, so state_marks() also compares
@@ -382,7 +571,7 @@ def state_marks():
     except OSError:
         names = []
     for n in names:
-        marks[n] = tuple(mt(f"{CLIENTS}/{n}/{f}") for f in LIVE_FILES)
+        marks[n] = tuple(mt(f"{CLIENTS}/{n}/{f}") for f in LIVE_FILES) + (bool(pause_of(meta(n))),)   # a pause running out changes no file
     try:
         pend = tuple(sorted(os.listdir(PENDING)))
     except OSError:
@@ -510,8 +699,86 @@ def set_approval_minutes(v, kind="unlock"):
     st = load_settings()
     st[WAIT_SETTING[kind]] = n
     write_private(SETTINGS, json.dumps(st))
-    log(f"{'passphrase' if kind == 'unlock' else 'renewal'} requests now wait {n} min by default (new requests; a waiting one keeps its time)")
+    log(f"{KIND_WORD[kind]} requests now wait {n} min by default (new requests; a waiting one keeps its time)")
     return n
+
+
+# Pause, per Unraid server: the API answers that server's requests (passphrase, check, renewal) with 503 "paused: ..."
+# and X-Remote-Keyfile-Paused, so its plugin stops asking for that boot or Fetch instead of retrying. Other servers
+# and the web UI are unaffected. Kept in its meta.json as "pause": {"until": epoch, or 0 for until resumed, "since",
+# "by"}, so it survives a restart; a timed pause ends on its own at "until".
+PAUSE_CHOICES = ((5, "5 minutes"), (10, "10 minutes"), (30, "30 minutes"), (60, "1 hour"), (720, "12 hours"))
+PAUSE_UNITS = {"m": 1, "min": 1, "minutes": 1, "h": 60, "hours": 60, "d": 1440, "days": 1440}
+PAUSE_MAX = 365 * 1440            # minutes: a longer custom pause is refused (use until resumed)
+
+
+def pause_of(m):
+    """None while it is answered, else its pause ({"until": epoch or 0, "since", "by"})."""
+    p = (m or {}).get("pause")
+    if not isinstance(p, dict) or not isinstance(p.get("until"), (int, float)):
+        return None
+    return p if not p["until"] or p["until"] > time.time() else None
+
+
+def check_pause(v):
+    """Minutes from "30", "30m", "2h", "1d" (0: until resumed, also "indefinitely" or "forever")."""
+    s = str(v).strip().lower().replace(" ", "")
+    if s in ("0", "indefinitely", "indefinite", "forever", "until-resumed"):
+        return 0
+    m = re.fullmatch(r"(\d{1,6})([a-z]*)", s)
+    if not m or (m.group(2) and m.group(2) not in PAUSE_UNITS):
+        raise Fail("pause: a number of minutes, or with h or d (90m, 2h, 1d), or indefinitely")
+    n = int(m.group(1)) * PAUSE_UNITS.get(m.group(2), 1)
+    if not 1 <= n <= PAUSE_MAX:
+        raise Fail(f"pause: 1 minute to {PAUSE_MAX // 1440} days, or indefinitely")
+    return n
+
+
+def fmt_left(sec):
+    sec = max(0, int(sec))
+    if sec < 60:
+        return "less than a minute"
+    d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
+    return " ".join(f"{n} {u}{'s' if n != 1 else ''}" for n, u in ((d, "day"), (h, "hour"), (m, "minute")) if n
+                    and not (d and u == "minute"))
+
+
+def pause_text(p):
+    return "until resumed" if not p["until"] else f"until {stamp(p['until'])} ({fmt_left(p['until'] - time.time())} left)"
+
+
+def set_pause(name, minutes, by):
+    """Pause name for that many minutes (0: until resumed), or resume it (None). Returns its pause, or None."""
+    with LOCK:
+        m = need_meta(name)
+        was = pause_of(m)
+        if minutes is None:
+            m.pop("pause", None)
+        else:
+            minutes = check_pause(minutes)
+            m["pause"] = {"until": time.time() + minutes * 60 if minutes else 0, "since": time.time(), "by": by}
+        write_meta(name, m)
+    if minutes is None:
+        slog(name, f"RESUMED: {name} is answered again ({by})" if was else f"{name} was not paused ({by})")
+    else:
+        slog(name, f"PAUSED: {name}'s requests are refused {pause_text(m['pause'])} ({by})")
+    changed()
+    return pause_of(m)
+
+
+def pause_sweep():
+    """Timed pauses that ran out: logged once and removed (they already stopped applying at their end)."""
+    for name in client_names():
+        with LOCK:
+            m = meta(name) or {}
+            p = m.get("pause")
+            if not (isinstance(p, dict) and p.get("until") and p["until"] <= time.time()):
+                continue
+            m.pop("pause", None)
+            write_meta(name, m)
+        slog(name, f"RESUMED: {name}'s pause ended; it is answered again")
+        changed()
+
 
 
 def set_server_settings(name, unlock_approval, auto_renew, waits=None, where=None):
@@ -521,9 +788,7 @@ def set_server_settings(name, unlock_approval, auto_renew, waits=None, where=Non
     for kind, w in (where or {}).items():
         set_places(name, kind, w)
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         before = (bool(m.get("unlock_approval")), m.get("auto_renew", True), dict(m.get("waits") or {}))
         m["unlock_approval"], m["auto_renew"] = bool(unlock_approval), bool(auto_renew)
         for kind, v in waits.items():
@@ -549,15 +814,13 @@ def set_server_settings(name, unlock_approval, auto_renew, waits=None, where=Non
 
 def set_server_wait(name, wait, kind="unlock"):
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         if str(wait).strip().lower() in ("", "default"):
             (m.get("waits") or {}).pop(kind, None)
         else:
             m.setdefault("waits", {})[kind] = check_approval_minutes(wait)
         write_meta(name, m)
-    slog(name, f"{'passphrase' if kind == 'unlock' else 'renewal'} requests from {name} wait {approval_minutes(name, kind)} min"
+    slog(name, f"{KIND_WORD[kind]} requests from {name} wait {approval_minutes(name, kind)} min"
          + ("" if (m.get("waits") or {}).get(kind) else " (the default)"))
 
 
@@ -680,10 +943,14 @@ def cert_days(name, expires, ca=CA_CRT):
     return days
 
 
+def new_serial():
+    return secrets.token_hex(16).upper().lstrip("0") or "1"
+
+
 def sign_pubkey(pub, cn, ext, days, ca=(CA_CRT, CA_KEY)):
     """A new certificate for an existing public key (renewal: the client keeps its key, so the passphrase
     encrypted to it stays valid). Returns (cert_pem, serial)."""
-    serial = secrets.token_hex(16).upper().lstrip("0") or "1"
+    serial = new_serial()
     crt = openssl("x509", "-new", "-force_pubkey", "{0}", "-subj", "/CN=" + cn, "-CA", ca[0], "-CAkey", ca[1],
                   "-set_serial", "0x" + serial, "-days", str(days), "-sha256", "-extfile", "{1}", files=[pub, ext.encode()])
     return crt, serial
@@ -691,7 +958,7 @@ def sign_pubkey(pub, cn, ext, days, ca=(CA_CRT, CA_KEY)):
 
 def sign(key, cn, ext, days):
     """Certificate for key (PEM bytes), signed by the CA. Returns (cert_pem, serial)."""
-    serial = secrets.token_hex(16).upper().lstrip("0") or "1"
+    serial = new_serial()
     csr = openssl("req", "-new", "-key", "{0}", "-subj", "/CN=" + cn, files=[key])
     crt = openssl("x509", "-req", "-in", "{0}", "-CA", CA_CRT, "-CAkey", CA_KEY, "-set_serial", "0x" + serial,
                   "-days", str(days), "-sha256", "-extfile", "{1}", files=[csr, ext.encode()])
@@ -778,6 +1045,14 @@ def meta(name):
     return m
 
 
+def need_meta(name):
+    """name's meta.json, or Fail if there is no such server."""
+    m = meta(name)
+    if not m:
+        raise Fail(f"no server named {name}")
+    return m
+
+
 def norm_serial(s):
     return s.strip().upper().lstrip("0")
 
@@ -834,9 +1109,7 @@ def request_renewal(name, expires=None, by="Renew", approved=False, allow=None):
     request still waits for Approve. approved: its renewal request was approved (keeps the length Renew chose).
     Returns the certificate's days."""
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         if approved and renewal_waiting(m):   # approving what Renew allowed: keep its length, and its time to collect
             m["renew"].pop("approval", None)
             m["renew"]["until"] = max(m["renew"]["until"], time.time() + m["renew"].get("allow", renew_allow_days()) * 86400)
@@ -878,9 +1151,7 @@ def withdraw_renew_request(name, why):
 
 def cancel_renewal(name):
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         if m.pop("renew", None):
             write_meta(name, m)
             slog(name, f"renewal of {name}'s certificate cancelled")
@@ -927,9 +1198,7 @@ def in_window(m):
 def set_force_due(name, on):
     """Mark name as expiring: treated as in its last days (it renews, or asks for approval) until it renews."""
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         if on:
             m["force_due"] = time.time()
         else:
@@ -945,9 +1214,7 @@ def approval_due(m):
 
 def set_auto_renew(name, on):
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         m["auto_renew"] = bool(on)
         write_meta(name, m)
         if on:
@@ -966,9 +1233,7 @@ APPROVAL_HOOKS = []
 
 def set_unlock_approval(name, on):
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         m["unlock_approval"] = bool(on)
         write_meta(name, m)
         if not on:
@@ -980,6 +1245,8 @@ def set_unlock_approval(name, on):
 
 
 KINDS = ("unlock", "renew")   # what a request asks for: the passphrase, or a renewed certificate
+KIND_WORD = {"unlock": "passphrase", "renew": "renewal"}   # in sentences: "passphrase requests", "renewal requests"
+KIND_TITLE = {"unlock": "Unlock", "renew": "Renewal"}      # its section on the page
 
 
 def approval_file(name, kind="unlock"):
@@ -1077,8 +1344,7 @@ def passphrase_gate(name, ip, rid=""):
             slog(name, f"approval: client={name} collected its passphrase (request {req_label(r)})")
             return "serve", f"{req_label(r)}; approved {stamp(r.get('decided', now))} ({r.get('by', 'web UI')})"
         if st == "waiting":
-            return 202, json.dumps({"approval": "waiting", "expires_in": max(1, int(r["expires"] - now)),
-                                    "request": req_label(r), "since": stamp(r["created"])}) + "\n"
+            return 202, waiting_reply(r)
         if st in ("denied", "expired", "lapsed") and not r.get("told"):   # say it once; asking again starts a new request
             r["told"] = now
             write_approval(name, r)
@@ -1245,10 +1511,10 @@ class WebSocket:
 # it was decided, every message posted for it is updated. Adding a service: one more ChatService subclass in
 # SERVICES; the server settings, the posting, the closing and the cleaning are shared.
 CHAT_LOCK = threading.Lock()
-CHAT_POLL = 3
+CHAT_POLL = float(os.environ.get("CHAT_POLL", "3"))   # seconds between closing ended requests' messages (tests: less)
 CHAT_CLEAN_EVERY = 60
 NOTE_MAX = 60
-KEEP_CHOICES = (("0", "Never"), ("1", "1 minute after it's answered"), ("60", "1 hour"), ("1440", "1 day"),
+KEEP_CHOICES = (("0", "Never"), ("1", "1 minute"), ("60", "1 hour"), ("1440", "1 day"),
                 ("10080", "7 days"), ("43200", "30 days"))   # minutes; any other number is a custom time
 KEEP_MAX = 525600   # a year
 UA = "RemoteKeyfile (https://github.com/maxandcheeses/unraid-remote-keyfile, 1)"
@@ -1285,6 +1551,7 @@ class ChatService:
     user_re = target_re = r".+"
     user_hint = target_hint = ""
     picker = True   # can list who could approve
+    dm_hint = ""
 
     def __init__(self):
         self.state = {}        # status ("ok"|"err", why), name: the listener's connection
@@ -1307,7 +1574,7 @@ class ChatService:
         if not st:
             return f'<b>{name}</b>, connecting&hellip;'
         if st[0] == "ok":
-            return f'<b>{name}</b>, <span class="good">connected</span>'
+            return f'<b>{name}</b>, <span class="ok">connected</span>'
         return f'<b>{name}</b>, <span class="bad">not connected: {esc(st[1])}</span>'
 
     def save(self, fields):
@@ -1378,6 +1645,20 @@ class ChatService:
     def members(self, target):
         raise Fail(f"{self.label} can't list who is in a chat: add user IDs")
 
+    def dm_target(self, uid):
+        """Where to post a direct message to uid (opened once, then remembered)."""
+        dms = self.state.setdefault("dms", {})
+        if uid not in dms:
+            dms[uid] = self.open_dm(uid)
+        return dms[uid]
+
+    def open_dm(self, uid):
+        return uid
+
+    def dm_fail(self, uid, e):
+        """A direct message to uid failed: a reason that says what to do."""
+        return Fail(f"{self.label}: no direct message to {uid}: {str(e).removeprefix(self.label + ': ')}")
+
     def listen(self, tok):
         """Receive button clicks while tok is the saved token (reconnecting); runs in its own thread."""
         raise NotImplementedError
@@ -1405,6 +1686,7 @@ class Discord(ChatService):
     key, label = "discord", "Discord"
     user_re = target_re = r"\d{15,21}"
     user_hint = target_hint = "the number Discord shows with Copy ID (turn on Developer Mode under Advanced)"
+    dm_hint = "each approver gets their own message from the bot, and must share a Discord server with it"
 
     def call(self, method, path, body=None, tok=None):
         tok = tok or self.token()
@@ -1425,6 +1707,20 @@ class Discord(ChatService):
 
     def whoami(self, fields):
         return self.call("GET", "/users/@me", tok=fields["discord_token"]).get("username", "")
+
+    def open_dm(self, uid):
+        try:
+            return str(self.call("POST", "/users/@me/channels", {"recipient_id": uid}).get("id", ""))
+        except Fail as e:
+            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
+                raise Fail("Discord: no such user (check the user ID)")
+            raise
+
+    def dm_fail(self, uid, e):
+        if "HTTP 403" in str(e):
+            e = ("Discord doesn't let the bot message them (the bot and they must share a Discord server, and they must "
+                 "allow direct messages from its members: that server's Privacy Settings)")
+        return super().dm_fail(uid, e)
 
     def bot_id(self):
         if not self.state.get("id"):
@@ -1451,23 +1747,29 @@ class Discord(ChatService):
                 raise
 
     def members(self, target):
-        """The members of the channel's Discord server (needs Server Members Intent), else recent writers."""
-        guild = self.call("GET", f"/channels/{target}").get("guild_id")
+        """The members of the channel's Discord server (needs Server Members Intent), else recent writers. No
+        channel (direct messages): the members of every Discord server the bot is in."""
+        guilds = [self.call("GET", f"/channels/{target}").get("guild_id")] if target else [
+            g["id"] for g in self.call("GET", "/users/@me/guilds")]
         people, note = {}, ""
         try:
-            after = "0"
-            for _ in range(5):   # up to 5000 members
-                batch = self.call("GET", f"/guilds/{guild}/members?limit=1000&after={after}")
-                for mem in batch:
-                    u = mem.get("user") or {}
-                    if not u.get("bot"):
-                        people[u["id"]] = mem.get("nick") or u.get("global_name") or u.get("username") or u["id"]
-                if len(batch) < 1000:
-                    break
-                after = batch[-1]["user"]["id"]
+            for guild in guilds[:10]:
+                after = "0"
+                for _ in range(5):   # up to 5000 members
+                    batch = self.call("GET", f"/guilds/{guild}/members?limit=1000&after={after}")
+                    for mem in batch:
+                        u = mem.get("user") or {}
+                        if not u.get("bot"):
+                            people.setdefault(u["id"], mem.get("nick") or u.get("global_name") or u.get("username") or u["id"])
+                    if len(batch) < 1000:
+                        break
+                    after = batch[-1]["user"]["id"]
         except Fail as e:
             if "HTTP 403" not in str(e):
                 raise
+            if not target:   # not an error: the list is optional, and adding by ID works
+                return people, ("To list people here, turn on Server Members Intent (Developer Portal, your "
+                                "application, Bot); or Add a user ID.")
             note = ("Only people who wrote in this channel recently are listed. For everyone in the server, turn on "
                     "Server Members Intent (Developer Portal, your application, Bot) and load the list again.")
             for msg_ in self.call("GET", f"/channels/{target}/messages?limit=100"):
@@ -1569,7 +1871,8 @@ class Discord(ChatService):
         if d.get("type") != 3 or not c:
             return
         user = (d.get("member") or {}).get("user") or d.get("user") or {}
-        ok, text, e = chat_click(self, c[1], c[0], user.get("id", ""), user.get("global_name") or user.get("username") or "?")
+        ok, text, e = chat_click(self, c[1], c[0], user.get("id", ""), user.get("global_name") or user.get("username") or "?",
+                                 (d.get("message") or {}).get("id"))
 
         def answer(body):
             try:
@@ -1591,6 +1894,7 @@ class Slack(ChatService):
     user_re, target_re = r"[UW][A-Z0-9]{6,15}", r"[CGD][A-Z0-9]{6,15}"
     user_hint = "a member ID like U012ABCDEF (their profile, the ⋮ menu, Copy member ID)"
     target_hint = "a channel ID like C012ABCDEF (the channel's name, About, at the bottom)"
+    dm_hint = "each approver gets their own message from the app (it needs the im:write scope and its Messages Tab: Global settings, Slack)"
 
     def call(self, method, body=None, tok=None):
         tok = tok or self.token()
@@ -1602,6 +1906,9 @@ class Slack(ChatService):
             why = {"invalid_auth": "the token was refused", "not_authed": "the token was refused",
                    "channel_not_found": "no such channel, or the bot can't see it (invite it: /invite @your-bot)",
                    "not_in_channel": "the bot isn't in that channel (invite it: /invite @your-bot)",
+                   "user_not_found": "no such member (check the member ID)",
+                   "cannot_dm_bot": "that member is a bot",
+                   "user_disabled": "that member's account is deactivated",
                    "missing_scope": f"the app lacks a permission ({j.get('needed', '')}): add it under OAuth & Permissions and reinstall"}
             raise Fail(f"Slack: {why.get(err, err)}")
         return j
@@ -1648,13 +1955,21 @@ class Slack(ChatService):
                 raise
 
     def members(self, target):
-        ids = self.call("conversations.members", {"channel": target, "limit": 200}).get("members", [])
+        """The channel's people; no channel (direct messages): the workspace's."""
+        if target:
+            ids = self.call("conversations.members", {"channel": target, "limit": 200}).get("members", [])
+            users = [self.call("users.info", {"user": uid}).get("user") or {} for uid in ids[:200]]
+        else:
+            users = self.call("users.list", {"limit": 500}).get("members", [])
         people = {}
-        for uid in ids[:200]:
-            u = self.call("users.info", {"user": uid}).get("user") or {}
-            if not u.get("is_bot") and not u.get("deleted") and uid != "USLACKBOT":
+        for u in users:
+            uid = u.get("id", "")
+            if uid and not u.get("is_bot") and not u.get("deleted") and uid != "USLACKBOT":
                 people[uid] = (u.get("profile") or {}).get("display_name") or u.get("real_name") or u.get("name") or uid
         return people, ""
+
+    def open_dm(self, uid):
+        return self.call("conversations.open", {"users": uid}).get("channel", {}).get("id", "")
 
     def listen(self, tok):
         wait, down = 5, None
@@ -1705,7 +2020,7 @@ class Slack(ChatService):
         if not c:
             return
         u, ch, ts = p.get("user") or {}, (p.get("channel") or {}).get("id", ""), (p.get("message") or (p.get("container") or {})).get("ts", "")
-        ok, text, e = chat_click(self, c[1], c[0], u.get("id", ""), u.get("name") or u.get("username") or "?")
+        ok, text, e = chat_click(self, c[1], c[0], u.get("id", ""), u.get("name") or u.get("username") or "?", ts)
         try:
             if not ok:
                 self.call("chat.postEphemeral", {"channel": ch, "user": u.get("id", ""), "text": text})
@@ -1722,8 +2037,9 @@ TELEGRAM_API = os.environ.get("TELEGRAM_API", "https://api.telegram.org").rstrip
 class Telegram(ChatService):
     key, label = "telegram", "Telegram"
     user_re, target_re = r"\d{3,15}", r"-?\d{3,20}"
-    user_hint = "a numeric user ID (the key server's log shows the ID of anyone who presses a button)"
+    user_hint = "User IDs are numbers (the key server's log shows the ID of anyone who presses a button)"
     target_hint = "a numeric chat ID, like -1001234567890 for a group (see How to set it up)"
+    dm_hint = "each approver gets their own message from the bot, after opening it in Telegram and pressing Start once"
     picker = False
 
     def call(self, method, body=None, tok=None, timeout=10):
@@ -1758,6 +2074,11 @@ class Telegram(ChatService):
 
     def mention(self, uid):
         return f'<a href="tg://user?id={uid}">{uid}</a>'
+
+    def dm_fail(self, uid, e):
+        if "HTTP 403" in str(e) or "HTTP 400" in str(e):
+            e = f"they must open @{self.bot_name()} in Telegram and press Start first (a bot can't write to someone first)"
+        return super().dm_fail(uid, e)
 
     def post(self, target, text, rid=None, users=()):
         body = {"chat_id": target, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
@@ -1812,7 +2133,7 @@ class Telegram(ChatService):
             return
         u, msg_ = q.get("from") or {}, q.get("message") or {}
         uname = u.get("username") or " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or "?"
-        ok, text, e = chat_click(self, c[1], c[0], str(u.get("id", "")), uname)
+        ok, text, e = chat_click(self, c[1], c[0], str(u.get("id", "")), uname, msg_.get("message_id"))
         try:
             self.call("answerCallbackQuery", {"callback_query_id": q.get("id"), "text": text[:190], "show_alert": not ok})
             if ok:
@@ -1823,6 +2144,16 @@ class Telegram(ChatService):
 
 
 SERVICES = {s.key: s for s in (Discord(), Slack(), Telegram())}
+
+
+def _list(xs, word):
+    """'A', 'A word B', 'A, B word C'."""
+    xs = list(xs)
+    return xs[0] if len(xs) == 1 else f"{', '.join(xs[:-1])} {word} {xs[-1]}"
+
+
+and_list = lambda xs: _list(xs, "and")
+
 PLACES = ("web",) + tuple(SERVICES)
 PLACE_LABEL = {"web": "this web page", **{k: s.label for k, s in SERVICES.items()}}
 
@@ -1869,14 +2200,24 @@ def chat_cfg(m, svc, kind=None):
     return c
 
 
+DM = "@dm"   # chat_target's target when each approver gets the request in a direct message
+
+
 def chat_target(m, svc, kind):
+    """(channel, or DM, who may approve)."""
     c = chat_cfg(m, svc, kind)
-    return c.get("channel", ""), c.get("users", [])
+    return (DM if c.get("dm") else c.get("channel", "")), c.get("users", [])
 
 
-def keep_minutes(m):
-    """A server's Delete the bots' messages after, in minutes (0 = never)."""
-    return int((m or {}).get("keep_minutes") or 0)
+def target_text(target):
+    return "direct messages" if target == DM else target
+
+
+def keep_minutes(m, svc=None):
+    """A server's Delete the bots' messages after, in minutes (0 = never), per chat service (meta keep[svc]; the older
+    single keep_minutes counts for a service without its own)."""
+    own = ((m or {}).get("keep") or {}).get(svc) if svc else None
+    return int(own if own is not None else (m or {}).get("keep_minutes") or 0)
 
 
 def check_keep_minutes(v):
@@ -1929,7 +2270,10 @@ def open_messages():
         return {(e.get("service"), str(e.get("message"))) for n in client_names() for e in chat_state(n)["open"]}
 
 
-def who_approves(svc, users):
+def who_approves(svc, users, dm=False):
+    if dm:
+        return ("Sent to " + and_list([svc.mention(u) for u in users]) + " in direct messages: the first answer counts."
+                if len(users) > 1 else "Sent to you only.")
     return ("Only " + ", ".join(svc.mention(u) for u in users) + " can approve.") if users else "Anyone in this chat can approve."
 
 
@@ -1938,12 +2282,13 @@ def request_text(svc, r):
     rep_ = r.get("replaced") or {}
     warn = (f"\n⚠️ It replaced a request from {svc.plain(rep_.get('ip'))}: two places hold this server's certificate. "
             "Deny it unless you know why." if rep_ and rep_.get("ip") != r.get("ip") else "")
+    target, users = chat_target(m, svc.key, r.get("kind", "unlock"))
     head = ("\U0001f4dc " if r.get("kind") == "renew" else "\U0001f510 ") + svc.bold(svc.plain(r["name"])) + f" asks for {what_asked(r)}"
     if r.get("kind") == "renew":
         head += f" (its certificate expires in {max(0, int(days_left(m)))} days)"
     return (f"{head}\nRequest {svc.code(req_label(r))} from {svc.plain(r.get('ip'))}, {stamp(r['created'])}.{warn}\n"
             f"It expires in {r.get('minutes', approval_minutes(r['name'], r.get('kind', 'unlock')))} min. "
-            + who_approves(svc, chat_target(m, svc.key, r.get("kind", "unlock"))[1]))
+            + who_approves(svc, users, target == DM))
 
 
 def chat_announce(r):
@@ -1959,21 +2304,41 @@ def chat_announce(r):
 APPROVAL_HOOKS.append(chat_announce)
 
 
+def chat_send(svc, target, text, rid, users):
+    """Post text in target, or with DM in each approver's direct messages: [(where, message id)] of those posted
+    and [reasons] for those that failed."""
+    if target != DM:
+        return [(target, svc.post(target, text, rid, users))], []
+    done, bad = [], []
+    for u in users:
+        try:
+            where = svc.dm_target(u)
+            done.append((where, svc.post(where, text, rid, ())))
+        except Fail as e:
+            bad.append(str(svc.dm_fail(u, e)))
+    return done, bad
+
+
 def chat_post_request(svc, r, target, users):
     text = request_text(svc, r)
     try:
-        mid = svc.post(target, text, r["id"], users)
+        done, bad = chat_send(svc, target, text, r["id"], users)
     except Fail as e:
-        slog(r["name"], f"{svc.label}: could not post {r['name']}'s request {req_label(r)}: {e}")
+        done, bad = [], [str(e)]
+    for why in bad:
+        slog(r["name"], f"{svc.label}: could not post {r['name']}'s request {req_label(r)}: {why}")
+    if not done:
         return
     with CHAT_LOCK:
         st = chat_state(r["name"])
-        st["open"] = [e for e in st["open"] if not (e.get("id") == r["id"] and e.get("service") == svc.key)] + [
-            {"service": svc.key, "id": r["id"], "kind": r.get("kind", "unlock"), "label": req_label(r), "target": target,
-             "message": mid, "users": list(users), "text": text}]
-        st["posted"].append({"service": svc.key, "target": target, "message": mid, "t": time.time(), "open": True})
+        here = {w for w, _ in done}
+        st["open"] = [e for e in st["open"] if not (e.get("id") == r["id"] and e.get("service") == svc.key and e.get("target") in here)] + [
+            {"service": svc.key, "id": r["id"], "kind": r.get("kind", "unlock"), "label": req_label(r), "target": w,
+             "message": mid, "users": list(users), "text": text} for w, mid in done]
+        st["posted"] += [{"service": svc.key, "target": w, "message": mid, "t": time.time(), "open": True} for w, mid in done]
         write_chat_state(r["name"], st)
-    slog(r["name"], f"{svc.label}: {r['name']}'s request {req_label(r)} posted to {target}")
+    slog(r["name"], f"{svc.label}: {r['name']}'s request {req_label(r)} posted to "
+         + (f"{len(done)} direct message{'s' if len(done) != 1 else ''}" if target == DM else target))
 
 
 def mark_answered(st, svc, message):
@@ -1983,14 +2348,16 @@ def mark_answered(st, svc, message):
             p.update(t=time.time(), open=False)
 
 
-def chat_click(svc, rid, approve, uid, uname):
-    """A press of Approve or Deny in svc: (counted, text to show, the open entry). The text is the outcome, or why
-    it didn't count (said only to the person who pressed)."""
+def chat_click(svc, rid, approve, uid, uname, message=None):
+    """A press of Approve or Deny on message in svc: (counted, text to show, the open entry). The text is the outcome,
+    or why it didn't count (said only to the person who pressed). The request's other messages (in other chats, or
+    other approvers' direct messages) are closed by chat_poll."""
     name = next((n for n in client_names() if approval_by_id(n, rid)), None)
     if not name:
         return False, "Not counted: that request is no longer on the key server.", None
+    mine = lambda x: x.get("id") == rid and x.get("service") == svc.key and (message is None or str(x.get("message")) == str(message))
     with CHAT_LOCK:
-        e = next((x for x in chat_state(name)["open"] if x.get("id") == rid and x.get("service") == svc.key), None)
+        e = next((x for x in chat_state(name)["open"] if mine(x)), None)
     users = e.get("users", []) if e else chat_target(meta(name), svc.key, (approval_by_id(name, rid) or {}).get("kind", "unlock"))[1]
     if users and uid not in users:
         slog(name, f"{svc.label}: {uname} (ID {uid}) pressed {'Approve' if approve else 'Deny'} on {name}'s request but may not decide it")
@@ -2001,7 +2368,7 @@ def chat_click(svc, rid, approve, uid, uname):
         return False, f"Not counted: {ex}.", e
     with CHAT_LOCK:
         st = chat_state(name)
-        st["open"] = [x for x in st["open"] if not (x.get("id") == rid and x.get("service") == svc.key)]
+        st["open"] = [x for x in st["open"] if not mine(x)]
         if e:
             mark_answered(st, svc.key, e.get("message"))
         write_chat_state(name, st)
@@ -2048,22 +2415,24 @@ def chat_poll():
         if changed:
             with CHAT_LOCK:
                 cur = chat_state(name)
-                ids = {(x["service"], x["id"]) for x in st["open"]} - {(x["service"], x["id"]) for x in keep}
-                cur["open"] = [x for x in cur["open"] if (x.get("service"), x.get("id")) not in ids]
+                key_ = lambda x: (x.get("service"), x.get("id"), str(x.get("message")))
+                ids = {key_(x) for x in st["open"]} - {key_(x) for x in keep}
+                cur["open"] = [x for x in cur["open"] if key_(x) not in ids]
                 write_chat_state(name, cur)
 
 
 def chat_clean_due():
-    """Every minute: delete each server's bot messages answered (or posted) longer ago than its keep minutes."""
+    """Every minute: delete each server's bot messages answered (or posted) longer ago than that chat's keep minutes."""
     for name in client_names():
-        k = keep_minutes(meta(name))
-        if not k:
+        m = meta(name)
+        if not any(keep_minutes(m, k) for k in SERVICES):
             continue
         with CHAT_LOCK:
             st = chat_state(name)
         gone = []
         for p in st["posted"]:
-            if p.get("open") or time.time() - p.get("t", 0) < k * 60:
+            k = keep_minutes(m, p.get("service"))
+            if not k or p.get("open") or time.time() - p.get("t", 0) < k * 60:
                 continue
             svc = SERVICES.get(p.get("service"))
             try:
@@ -2077,38 +2446,41 @@ def chat_clean_due():
                 cur = chat_state(name)
                 cur["posted"] = [p for p in cur["posted"] if p not in gone]
                 write_chat_state(name, cur)
-            log(f"chat: deleted {len(gone)} old bot message(s) for {name} (older than {fmt_minutes(k)})")
+            log(f"chat: deleted {len(gone)} old bot message(s) for {name} ("
+                + ", ".join(sorted({f"{SERVICES[p['service']].label} after {fmt_minutes(keep_minutes(m, p['service']))}" for p in gone
+                                    if p.get("service") in SERVICES})) + ")")
 
 
-def chat_clean_now(name, wait=False):
-    """Delete Now: every bot message posted for name (not an open request's), in the background. Discord's channel
-    is also scanned, for messages from before they were recorded."""
+def chat_clean_now(name, wait=False, svc=None):
+    """Delete Now: every bot message posted for name (not an open request's) in svc's chat, or in every chat, in the
+    background. Discord's channel is also scanned, for messages from before they were recorded."""
     m = meta(name) or {}
+    mine = lambda p: not p.get("open") and (svc is None or p.get("service") == svc)
 
     def run():
         n = 0
         with CHAT_LOCK:
             st = chat_state(name)
-        for p in [p for p in st["posted"] if not p.get("open")]:
-            svc = SERVICES.get(p.get("service"))
+        for p in [p for p in st["posted"] if mine(p)]:
+            chat = SERVICES.get(p.get("service"))
             try:
-                if svc and svc.configured():
-                    svc.delete(p["target"], p["message"])
+                if chat and chat.configured():
+                    chat.delete(p["target"], p["message"])
                     n += 1
             except Fail as e:
-                log(f"{svc.label}: could not delete a message for {name}: {e}")
+                log(f"{chat.label}: could not delete a message for {name}: {e}")
         with CHAT_LOCK:
             cur = chat_state(name)
-            cur["posted"] = [p for p in cur["posted"] if p.get("open")]
+            cur["posted"] = [p for p in cur["posted"] if not mine(p)]
             write_chat_state(name, cur)
-        for kind in KINDS:
+        for kind in (KINDS if svc in (None, "discord") else ()):
             ch = chat_target(m, "discord", kind)[0]
-            if ch and SERVICES["discord"].configured():
+            if ch and ch != DM and SERVICES["discord"].configured():
                 try:
                     n += SERVICES["discord"].clear_channel(ch)
                 except Fail as e:
                     log(f"Discord: could not clear channel {ch}: {e}")
-        slog(name, f"chat: deleted {n} of the bots' messages for {name} (Delete now)")
+        slog(name, f"chat: deleted {n} of the bots' messages for {name}" + (f" in {SERVICES[svc].label}" if svc else "") + " (Delete now)")
         return n
     if wait:
         return run()
@@ -2116,22 +2488,36 @@ def chat_clean_now(name, wait=False):
 
 
 def chat_test(name, svc, target, users):
-    """Post a test message in svc's chat (the form's values, before saving)."""
+    """Post a test message in svc's chat, or each approver's direct messages (the form's values, before saving).
+    Returns (all posted, what happened); raises Fail if nothing was posted."""
     if not svc.configured():
         raise Fail(f"{svc.label}: no bot set up yet (Global settings, {svc.label})")
     if not target:
         raise Fail(f"{svc.label}: enter the channel first")
-    mid = svc.post(target, f"Test from the Remote Keyfile key server: approval requests from {svc.bold(svc.plain(name))} "
-                           f"are posted here. {who_approves(svc, users)}", None, users)
-    with CHAT_LOCK:
-        st = chat_state(name)
-        st["posted"].append({"service": svc.key, "target": target, "message": mid, "t": time.time(), "open": False})
-        write_chat_state(name, st)
-    slog(name, f"{svc.label}: test message for {name} posted to {target}")
+    if target == DM and not users:
+        raise Fail(f"{svc.label}: direct messages go to the approvers: add at least one")
+    dm = target == DM
+    done, bad = chat_send(svc, target, f"Test from the Remote Keyfile key server: approval requests from {svc.bold(svc.plain(name))} "
+                                       f"are {'sent to you here' if dm else 'posted here'}. {who_approves(svc, users, dm)}", None, users)
+    if done:
+        with CHAT_LOCK:
+            st = chat_state(name)
+            st["posted"] += [{"service": svc.key, "target": w, "message": mid, "t": time.time(), "open": False} for w, mid in done]
+            write_chat_state(name, st)
+        slog(name, f"{svc.label}: test message for {name} posted to " + (f"{len(done)} direct message(s)" if dm else target))
+    if bad and not done:
+        raise Fail(" ".join(bad))
+    if bad:
+        return False, f"Sent to {len(done)} of {len(users)}. " + " ".join(bad)
+    return True, f"A test message was sent to {and_list(users)}." if dm else "A test message was posted."
 
 
 def clean_people(svc, users, notes):
-    users = list(dict.fromkeys(svc.check_user(u) for u in users if str(u).strip()))
+    """Approvers checked, each once: an ID listed twice is refused."""
+    users = [svc.check_user(u) for u in users if str(u).strip()]
+    dup = next((u for i, u in enumerate(users) if u in users[:i]), None)
+    if dup:
+        raise Fail(f"{svc.label}: {dup} is listed twice: remove one")
     notes = {u: " ".join(str((notes or {}).get(u, "")).split())[:NOTE_MAX] for u in users}
     return users, {u: t for u, t in notes.items() if t}
 
@@ -2142,17 +2528,23 @@ def set_server_chat(name, key, channel, users=(), notes=None, renew=None):
     svc = SERVICES[key]
     if notes is None:   # keep the comments of the IDs that stay (the command line has none)
         notes = chat_cfg(meta(name), key).get("notes", {})
+
+    def where(ch, users, renewals=False):
+        if ch != DM:
+            return {"channel": svc.check_target(ch)}
+        if not [u for u in users if str(u).strip()]:
+            raise Fail(f"{svc.label}: direct messages go to the approvers: add at least one"
+                       + (" for renewals" if renewals else ""))
+        return {"dm": True}
     c = {}
     if str(channel).strip():
-        c["channel"] = svc.check_target(channel)
+        c = where(channel, users)
         c["users"], c["notes"] = clean_people(svc, users, notes)
         if renew and str(renew[0]).strip():
             ru, rn = clean_people(svc, renew[1], renew[2])
-            c["renew"] = {"channel": svc.check_target(renew[0]), "users": ru, "notes": rn}
+            c["renew"] = dict(where(renew[0], ru, True), users=ru, notes=rn)
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         before = (m.get("chat") or {}).get(key) or {}
         m.setdefault("chat", {})
         if c:
@@ -2162,22 +2554,36 @@ def set_server_chat(name, key, channel, users=(), notes=None, renew=None):
         write_meta(name, m)
 
     def desc(x):
+        if x.get("dm"):
+            return "direct messages to " + ", ".join(u + (f" ({x['notes'][u]})" if x.get("notes", {}).get(u) else "") for u in x["users"])
         return (f"{x['channel']}, " + ("only " + ", ".join(u + (f" ({x['notes'][u]})" if x.get("notes", {}).get(u) else "") for u in x["users"])
                                         if x.get("users") else "anyone in it") + " can approve")
     if c != before:
         slog(name, f"{svc.label} for {name}: " + (desc(c) + (f"; renewals in {desc(c['renew'])}" if c.get("renew") else "") if c else "off"))
 
 
-def set_keep_minutes(name, keep):
+def set_keep_minutes(name, keep, svc=None):
+    """Delete the bots' messages after keep minutes (0: never), in svc's chat, or in every chat."""
     keep = check_keep_minutes(keep)
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
-        if keep != keep_minutes(m):
-            slog(name, f"{name}: the bots' messages are " + (f"deleted {fmt_minutes(keep)} after they're answered" if keep else "kept"))
-        m["keep_minutes"] = keep
+        m = need_meta(name)
+        svcs = [svc] if svc else list(SERVICES)
+        if any(keep != keep_minutes(m, k) for k in svcs):
+            slog(name, f"{name}: the bots' messages" + (f" in {SERVICES[svc].label}" if svc else "") + " are "
+                 + (f"deleted {fmt_minutes(keep)} after they're answered" if keep else "kept"))
+        for k in svcs:
+            m.setdefault("keep", {})[k] = keep
         write_meta(name, m)
+
+
+def keep_field(f, key):
+    """A chat's Delete the bots' messages after, from the settings form ({key}_keep, or {key}_keepmin when Custom)."""
+    v = f.get(f"{key}_keep", "0")
+    if v == "custom":
+        v = f.get(f"{key}_keepmin", "")
+        if not str(v).strip().lstrip("0"):
+            raise Fail(f"{SERVICES[key].label}, delete the bot's messages after, Custom: 1 to {KEEP_MAX} minutes")
+    return v
 
 
 def set_places(name, kind, where):
@@ -2186,16 +2592,14 @@ def set_places(name, kind, where):
         if w in SERVICES and not SERVICES[w].configured():
             raise Fail(f"{SERVICES[w].label}: no bot set up yet (Global settings, {SERVICES[w].label})")
     if not where:
-        raise Fail(f"{'Unlock' if kind == 'unlock' else 'Renewal'}, approve in: tick at least one place")
+        raise Fail(f"{KIND_TITLE[kind]}, approve in: tick at least one place")
     with LOCK:
-        m = meta(name)
-        if not m:
-            raise Fail(f"no server named {name}")
+        m = need_meta(name)
         before = places(m, kind)
         m.setdefault("places", {})[kind] = where
         write_meta(name, m)
     if before != where:
-        slog(name, f"{name}: {'passphrase' if kind == 'unlock' else 'renewal'} requests are approved in "
+        slog(name, f"{name}: {KIND_WORD[kind]} requests are approved in "
              + ", ".join(PLACE_LABEL[w] for w in where))
 
 
@@ -2257,7 +2661,7 @@ def decide_approval(name, approve, by="web UI", request_id=None, kind=None, plac
             raise Fail(f"{name} has no request waiting for approval")
         where = places(meta(name), r["kind"])
         if place and place not in where:
-            raise Fail(f"{name}'s {'renewal' if r['kind'] == 'renew' else 'passphrase'} requests are approved in "
+            raise Fail(f"{name}'s {KIND_WORD[r['kind']]} requests are approved in "
                        + ", ".join(PLACE_LABEL[w] for w in where) + f", not in {PLACE_LABEL.get(place, place)}")
         now = time.time()
         r.update(state="approved" if approve else "denied", by=by, decided=now)
@@ -2323,8 +2727,10 @@ def issue_renewal(name, m, serial, der, days):
 # One open request per server and kind. A new one revokes the previous (waiting or approved): asking it again
 # answers 410 "replaced". The token is the key server's own (unguessable); the certificate must still be the same
 # server's, and an unlock request is collected only from the address that made it.
-POLL_MIN, POLL_MAX = 1, 600   # seconds a plugin waits between asks while its request waits (retry_after); the plugin
-POLL_DEFAULT = {"unlock": 10, "renew": 10}   # accepts 1 to 600 too
+POLL_MIN = 1   # seconds a plugin waits between asks while its request waits (retry_after)
+POLL_MAX = {"unlock": 600, "renew": 86400}   # a booting server asks often; a renewal has days left, so up to a day
+POLL_DEFAULT = {"unlock": 10, "renew": 10}   # plugins before 2026.12.06 accept only 1 to 600 (else their own 10 s)
+POLL_UNITS = (("hours", 3600), ("minutes", 60), ("seconds", 1))
 POLL_SETTING = {"unlock": "poll_unlock_seconds", "renew": "poll_renew_seconds"}
 
 
@@ -2333,27 +2739,43 @@ def poll_seconds(kind="unlock"):
         n = int(load_settings().get(POLL_SETTING[kind], POLL_DEFAULT[kind]))
     except (TypeError, ValueError):
         n = POLL_DEFAULT[kind]
-    return n if POLL_MIN <= n <= POLL_MAX else POLL_DEFAULT[kind]
+    return n if POLL_MIN <= n <= POLL_MAX[kind] else POLL_DEFAULT[kind]
 
 
-def check_poll_seconds(v):
-    try:
-        n = int(str(v).strip())
-    except ValueError:
-        raise Fail(f"Ask again every: a whole number of seconds, {POLL_MIN} to {POLL_MAX}")
-    if not POLL_MIN <= n <= POLL_MAX:
-        raise Fail(f"Ask again every: {POLL_MIN} to {POLL_MAX} seconds")
+def poll_limit(kind):
+    """'1 to 600 seconds', '1 second to 24 hours'."""
+    return f"{POLL_MIN} to {POLL_MAX[kind]} seconds" if POLL_MAX[kind] < 3600 else f"1 second to {fmt_every(POLL_MAX[kind])}"
+
+
+def fmt_every(n):
+    """Seconds as the largest whole unit: '10 s'-style words: '24 hours', '90 minutes', '45 seconds'."""
+    for unit, size in POLL_UNITS:
+        if n % size == 0 and n >= size:
+            k = n // size
+            return f"{k} {unit if k != 1 else unit[:-1]}"
+    return f"{n} seconds"
+
+
+def check_poll_seconds(v, kind="unlock", unit=1):
+    """Seconds from a whole number (times unit), or from the command line's '30', '30s', '10m', '24h'."""
+    t = str(v).strip().lower()
+    m = re.fullmatch(r"(\d{1,6})\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hours?)?", t)
+    if not m:
+        raise Fail(f"Ask again every: a whole number, {poll_limit(kind)}")
+    n = int(m.group(1)) * ({"s": 1, "m": 60, "h": 3600}[m.group(2)[0]] if m.group(2) else unit)
+    if not POLL_MIN <= n <= POLL_MAX[kind]:
+        raise Fail(f"Ask again every ({KIND_WORD[kind]} requests): {poll_limit(kind)}")
     return n
 
 
-def set_poll_seconds(v, kind="unlock"):
-    n = check_poll_seconds(v)
+def set_poll_seconds(v, kind="unlock", unit=1):
+    n = check_poll_seconds(v, kind, unit)
     st = load_settings()
     if st.get(POLL_SETTING[kind]) == n:
         return n
     st[POLL_SETTING[kind]] = n
     write_private(SETTINGS, json.dumps(st))
-    log(f"plugins waiting for approval of a {'passphrase' if kind == 'unlock' else 'renewal'} request now ask every {n} s")
+    log(f"plugins waiting for approval of a {KIND_WORD[kind]} request now ask every {fmt_every(n)}")
     return n
 
 
@@ -2462,7 +2884,7 @@ def last_seen(name):
 CLIENT_EXT = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n"
 
 
-def add_client(name, passphrase, code=None, replace=False, minutes=15, expires=DEFAULT_EXPIRY):
+def add_client(name, passphrase, code=None, replace=False, minutes=15, expires=DEFAULT_EXPIRY, vkey=None):
     """Make the client's key and certificate, encrypt the passphrase to it, keep only the serial and the
     ciphertext. Returns (bundle, server_code). The bundle (certificate + key + CA) exists only in this return
     value and, with a plugin code, in the pending pickup: found by the plugin's code, locked with both codes,
@@ -2475,6 +2897,8 @@ def add_client(name, passphrase, code=None, replace=False, minutes=15, expires=D
     auto = (meta(name) or {}).get("auto_renew", True)   # a replaced server keeps its renewal setting
     if meta(name) and not replace:
         raise Fail(f"{name} already exists; use replace (new passphrase and certificate) or remove it first")
+    if vault_on() and not (vkey or VAULT_KEY["k"]):
+        raise Fail("the key server is locked: unlock it first (Unraid servers page)")
     key = openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072")
     crt, serial = sign(key, name, CLIENT_EXT, days)
     enc = openssl("pkeyutl", "-encrypt", "-certin", "-inkey", "{0}", "-pkeyopt", "rsa_padding_mode:oaep",
@@ -2497,7 +2921,7 @@ def add_client(name, passphrase, code=None, replace=False, minutes=15, expires=D
             shutil.rmtree(cdir(name))
         cancel_pending(name)
         os.makedirs(cdir(name), mode=0o700)
-        write_private(f"{cdir(name)}/secret.enc", enc)
+        store_secret(name, enc, vkey)
         if kept:
             write_private(hist_file(name), kept)
         write_private(f"{cdir(name)}/meta.json", json.dumps({"serial": serial, "created": time.time(), "expires": end,
@@ -2711,6 +3135,10 @@ class KeyHandler(BaseHandler):
             log(f"REFUSED {ip} CN={cn} serial={norm_serial(serial)}: certificate removed or not issued here")
             self.send(403, "forbidden\n")
             return None
+        if self.locked(name):   # before the rate limit: it waits and asks again
+            return None
+        if self.paused(name):   # before the rate limit: it stops asking once told
+            return None
         if not (method == "GET" and self.path.split("?")[0] == "/v1/passphrase" and self.polling(name, ip)) \
                 and not (method == "POST" and self.path == "/v1/renew" and (approval(name, "renew") or {}).get("state") == "waiting") \
                 and not (method == "GET" and self.path.startswith("/v1/requests/") and self.live_token(name)) \
@@ -2723,6 +3151,36 @@ class KeyHandler(BaseHandler):
         if cas:
             note_cas(name, cas)
         return name, serial
+
+    def locked(self, name):
+        """The key server is locked (passphrase set, restarted, not unlocked yet): answer 503 with "locked": true (True).
+        The plugin keeps asking every retry_after seconds for up to expires_in, waiting for someone to unlock it."""
+        if not vault_locked():
+            return False
+        if time.time() - LOCKED_LOGGED.get(name, 0) >= 600:   # it asks every few seconds: logged every 10 minutes
+            LOCKED_LOGGED[name] = time.time()
+            slog(name, f"LOCKED: {self.command} {self.path.split('?')[0][:64]} from client={name} ({self.client_address[0]}) "
+                       "waits: the key server is locked until someone unlocks it")
+        wait, every = approval_minutes(name, "unlock") * 60, poll_seconds("unlock")
+        self.send(503, json.dumps({"locked": True, "message": "the key server is locked: waiting for someone to unlock it "
+                                   "on its web page", "expires_in": wait, "retry_after": every}) + "\n",
+                  "application/json", [("X-Remote-Keyfile-Locked", "1"), ("Retry-After", str(every))])
+        return True
+
+    def paused(self, name):
+        """name is paused: answer 503 "paused: ..." (True). Its plugin then gives up this boot's or Fetch's request
+        instead of retrying, and says why; X-Remote-Keyfile-Paused is when it ends (epoch seconds, 0: until resumed)."""
+        p = pause_of(meta(name))
+        if not p:
+            return False
+        slog(name, f"PAUSED: refused {self.command} {self.path.split('?')[0][:64]} from client={name} "
+                   f"({self.client_address[0]}): paused {pause_text(p)}")
+        hd = [("X-Remote-Keyfile-Paused", str(int(p["until"])))]
+        if p["until"]:
+            hd.append(("Retry-After", str(max(1, int(p["until"] - time.time())))))
+        self.send(503, f"paused: the key server is not answering this server's requests {pause_text(p)}; "
+                       "ask again once it resumes\n", headers=hd)
+        return True
 
     def live_token(self, name):
         """Asking about one of its own open requests (POST /v1/requests gave the address): not rate limited."""
@@ -2754,8 +3212,8 @@ class KeyHandler(BaseHandler):
         if path != "/v1/passphrase":
             return self.send(404, "not found\n")
         try:
-            enc = open(f"{cdir(name)}/secret.enc", "rb").read()
-        except OSError:
+            enc = load_secret(name)
+        except (OSError, Fail):
             return self.send(404, "no passphrase for this client\n")
         approved = ""
         if (meta(name) or {}).get("unlock_approval"):
@@ -2785,8 +3243,8 @@ class KeyHandler(BaseHandler):
                 return self.send(200, crt, "application/x-pem-file")
             if code == "serve":
                 try:
-                    enc = open(f"{cdir(name)}/secret.enc", "rb").read()
-                except OSError:
+                    enc = load_secret(name)
+                except (OSError, Fail):
                     return self.send(404, "no passphrase for this client\n")
                 collected(name, r)
                 approved = (f"{req_label(r)}; approved {stamp(r.get('decided', time.time()))} ({r.get('by', 'web UI')})"
@@ -2802,8 +3260,8 @@ class KeyHandler(BaseHandler):
         The handshake already proved the client holds the key of a certificate this server still knows; the stored
         ciphertext must be one RSA block of that certificate's key size (it was encrypted to that certificate)."""
         try:
-            enc = open(f"{cdir(name)}/secret.enc", "rb").read()
-        except OSError:
+            enc = load_secret(name)
+        except (OSError, Fail):
             slog(name, f"check from client={name} ({ip}): no passphrase stored")
             return self.send(409, "no passphrase stored for this client\n")
         try:
@@ -2837,7 +3295,7 @@ class KeyHandler(BaseHandler):
                 kind = None
             if not kind:
                 return self.send(400, "kind: unlock or renew\n")
-            if kind == "unlock" and not os.path.exists(f"{cdir(c[0])}/secret.enc"):
+            if kind == "unlock" and not has_secret(c[0]):
                 return self.send(404, "no passphrase for this client\n")
             with LOCK:
                 code, body = create_request(c[0], kind, ip, c[1])
@@ -2896,6 +3354,7 @@ class KeyHandler(BaseHandler):
 SESSIONS = {}                     # token -> {"csrf", "expires", "end"}
 SESSION_IDLE, SESSION_MAX = 30 * 60, 8 * 3600
 LOGIN_FAILS = Limiter(5, 15 * 60)
+VAULT_FAILS = Limiter(5, 15 * 60)   # wrong key server passphrases
 
 # Styled after the Unraid plugin style guide (github.com/maxandcheeses/unraid-style-guide): Unraid's black menu bar
 # and outlined uppercase buttons; sections with a line above; labels right-aligned beside their fields; one card per
@@ -2937,13 +3396,26 @@ input[type=text],input[type=password],input[type=number],select{font:inherit;col
  border-bottom:1px solid var(--in);padding:4px 6px;width:340px;max-width:100%;border-radius:0;outline:none}
 input[type=number]{width:7em}select{width:auto;min-width:0;padding-right:22px;cursor:pointer}select option{background:var(--bg);color:var(--fg)}
 input:focus,select:focus{border-bottom-color:var(--b)}
-button,.btn{font:inherit;font-size:11.5px;font-weight:bold;text-transform:uppercase;letter-spacing:2px;color:var(--b);cursor:pointer;
- text-decoration:none;display:inline-block;text-align:center;min-width:8em;padding:8px 16px;margin:0;border:0;border-radius:0;
- background:linear-gradient(90deg,var(--a),var(--b)) 0 0/100% 1px no-repeat,linear-gradient(90deg,var(--a),var(--b)) 0 100%/100% 1px no-repeat,
- linear-gradient(var(--a),var(--a)) 0 0/1px 100% no-repeat,linear-gradient(var(--b),var(--b)) 100% 0/1px 100% no-repeat}
-button:hover,.btn:hover{background:linear-gradient(90deg,var(--a),var(--b));color:#fff}
-button.small,.btn.small{min-width:0;padding:4px 12px;font-size:10.5px}
-form.inline{display:inline;margin:0}.split{display:inline-flex;vertical-align:middle}.split .caret{margin-left:-1px;padding:4px 6px;letter-spacing:0}
+/* buttons: a real 1px border painted with the brand gradient (border-box) over the colour behind the button
+   (padding-box, --fill: tinted where the button sits on a tinted box), so every edge is the same crisp width */
+:root{--fill:var(--bg)}
+.card-head,.login{--fill:color-mix(in srgb,var(--bg) 94%,#808080)}
+.msg.err{--fill:color-mix(in srgb,var(--bg) 90%,#e05d44)}.msg.warn{--fill:color-mix(in srgb,var(--bg) 90%,#e0a000)}
+.msg.ok{--fill:color-mix(in srgb,var(--bg) 90%,#3c3)}
+button,.btn{font:inherit;font-size:11px;line-height:16px;font-weight:bold;text-transform:uppercase;letter-spacing:1.5px;color:var(--b);cursor:pointer;
+ text-decoration:none;display:inline-block;text-align:center;min-width:6em;padding:4px 11px;margin:0;border:1px solid transparent;border-radius:6px;
+ background:linear-gradient(var(--fill),var(--fill)) padding-box,linear-gradient(90deg,var(--a),var(--b)) border-box}
+button:hover,.btn:hover,.menu[open]>summary.btn{background:linear-gradient(90deg,var(--a),var(--b)) border-box;color:#fff}
+button:disabled{opacity:.4;cursor:default}
+button:disabled:hover{background:linear-gradient(var(--fill),var(--fill)) padding-box,linear-gradient(90deg,var(--a),var(--b)) border-box;color:var(--b)}
+button.small,.btn.small{min-width:0;padding:2px 9px;font-size:10px;line-height:14px}
+form.inline{display:inline;margin:0}
+/* a button with a dropdown (Renew ▾, Resume ▾): one control, joined; the borders overlap into one thin divider */
+.split{display:inline-flex;vertical-align:middle;align-items:stretch}.split>form,.split>.menu{display:flex}
+.split>form>button{border-top-right-radius:0;border-bottom-right-radius:0}
+.split .caret{margin-left:-1px;padding:2px 6px;letter-spacing:0;border-top-left-radius:0;border-bottom-left-radius:0;height:100%;
+ background:linear-gradient(var(--fill),var(--fill)) padding-box,linear-gradient(var(--b),var(--b)) border-box}
+.split .caret:hover,.split .menu[open]>.caret{background:var(--b);color:#fff}
 .ok{color:#3c3}.warn{color:#e0a000}.bad{color:#e05d44}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
 .code{font:bold 2em/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.08em}
@@ -2971,7 +3443,6 @@ details>summary{cursor:pointer}
 .subsec.first{margin-top:.4em;border-top:0;padding-top:0}.subsec.savebar{margin-top:.6em;padding-top:0}
 .howto{margin:0 0 .8em;font-size:.92em;max-width:60em}.howto>summary{color:#888}.howto[open]>summary{margin-bottom:.3em}
 .howto ol{margin:.2em 0 .4em;padding-left:1.6em}.howto li{margin:.25em 0;line-height:1.45}
-.good{color:#3c3}.bad{color:#e05d44}
 .places label{margin-right:1em;white-space:nowrap}.places .mute{opacity:.6}
 .dpick{display:flex;flex-wrap:wrap;gap:.3em 1.2em;margin:.5em 0 .2em;max-width:44em;max-height:14em;overflow:auto}
 .dpick label{white-space:nowrap;cursor:pointer}
@@ -2979,6 +3450,7 @@ details>summary{cursor:pointer}
 .dusers{display:flex;flex-direction:column;align-items:flex-start;gap:.35em;margin:.5em 0 .2em}
 .duser{display:flex;gap:.6em;align-items:center}.duser .uid{width:13em}.duser .note{width:18em}
 .duser .x{all:unset;cursor:pointer;opacity:.6;font-size:1.3em;line-height:1;padding:0 .3em}
+.duser .uid.dup{border-color:#e05d44;outline:1px solid #e05d44}
 .duser .x:hover,.duser .x:focus-visible{opacity:1;outline:1px solid currentColor;outline-offset:1px}.dpick .help,.dpick .bad{flex-basis:100%}.srvset>form{padding:4px 12px 10px}.problem form{margin-left:.6em}
 .tabs{display:flex;gap:.2em;margin:0 0 1em;border-bottom:1px solid rgba(128,128,128,.3)}
 .tabs a{padding:.5em 1em;color:inherit;text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px;opacity:.7}
@@ -2988,7 +3460,6 @@ details>summary{cursor:pointer}
 .empty{color:#888;margin:.4em 0 1em}
 /* menus: a details element, so they work without script; the script closes others and on Escape */
 .menu{position:relative;display:inline-block}.menu>summary{list-style:none}.menu>summary::-webkit-details-marker{display:none}
-.menu[open]>summary.btn{background:linear-gradient(90deg,var(--a),var(--b));color:#fff}
 .kebab{cursor:pointer;padding:2px 8px;border-radius:4px;font-size:1.2em;line-height:1.2;color:inherit}
 .kebab:hover,.menu[open]>.kebab{background:rgba(128,128,128,.18)}
 .menu-list{position:absolute;right:0;top:calc(100% + 4px);z-index:9004;min-width:190px;padding:4px 0;text-align:left;border-radius:5px;
@@ -3005,9 +3476,9 @@ table.list th,table.list td{padding:3px 14px 3px 0;text-align:left;font-weight:n
 /* result and warning boxes */
 .msg{display:flex;gap:.7em;align-items:flex-start;margin:.4em 0 .9em;padding:8px 12px;border-left:3px solid;line-height:1.45;max-width:60em}
 .msg i{font-style:normal;font-weight:bold}.msg.err{border-color:#e05d44;background:rgba(224,93,68,.1)}.msg.err i{color:#e05d44}
-.msg.ok{border-color:#3c3;background:rgba(51,204,51,.1)}.msg.ok i{color:#3c3}
+.msg.ok i{color:#3c3}
 .msg.warn{border-color:#e0a000;background:rgba(224,160,0,.1)}.msg.warn i{color:#e0a000}
-.msg.ok{display:inline-flex;align-items:center;gap:.55em;padding:5px 8px 5px 12px;border-left:0;border-radius:4px;box-shadow:0 1px 3px rgba(0,0,0,.15);transition:opacity .5s,transform .5s}
+.msg.ok{background:rgba(51,204,51,.1);display:inline-flex;align-items:center;gap:.55em;padding:5px 8px 5px 12px;border-left:0;border-radius:4px;box-shadow:0 1px 3px rgba(0,0,0,.15);transition:opacity .5s,transform .5s}
 .msg.ok .grow{flex:0 1 auto}.msg.ok b{font-weight:600;margin-right:.35em}.msg.ok.fade{opacity:0;transform:translateY(-4px)}
 .buttons .saved{color:#3c3;font-weight:600;align-self:center;margin-left:.4em;opacity:0;transition:opacity .4s}.buttons .saved.on{opacity:1}
 .savemsg,.ajaxmsg{min-height:0}.savemsg .msg,.ajaxmsg .msg{margin:.5em 0 0}
@@ -3064,6 +3535,38 @@ def msg(kind, title, text=""):
     return (f'<div class="msg {kind}" role="{"alert" if kind == "err" else "status"}"><i>{ICONS[kind]}</i><div class="grow"><b>{esc(title)}</b>'
             + ((f' {esc(text)}' if kind == "ok" else f'<br>{esc(text)}') if text else "")
             + '</div><button type="button" class="dismiss" title="Dismiss" aria-label="Dismiss">&times;</button></div>')
+
+
+def sel(on):
+    return " selected" if on else ""
+
+
+def setform(action, s, defaults=None):
+    """A settings section's form: its Save, Cancel and Reset (setbar) work in the page's script; defaults are what Reset fills in."""
+    return (f'<form method="post" action="{action}" class="setform"'
+            + (f' data-defaults="{esc(json.dumps(defaults))}"' if defaults is not None else "") + f'>{s}')
+
+
+def setbar(reset=True, save="Save"):
+    """Save (only after a change), Cancel (back to what is saved) and Reset (fill in the defaults; Save keeps them)."""
+    return row("&nbsp;", f'<div class="buttons"><button class="save">{save}</button><button type="button" class="cancel">Cancel</button>'
+               + ('<button type="button" class="reset" title="Fill in the defaults (not saved until you press Save)">Reset to defaults</button>'
+                  if reset else "") + '</div>')
+
+
+def form_expiry(f, default):
+    """The expiry chosen in a form: one of EXPIRY_CHOICES, or Custom with its days; "same" stays None (Renew)."""
+    exp = f.get("expires", default)
+    if exp == "same":
+        return None
+    if exp == "custom":
+        days = f.get("days", "").strip()
+        if not re.fullmatch(r"\d{1,4}", days):
+            raise Fail("enter the number of days the certificate is valid (1 to 7305)")
+        return days + "d"
+    if exp not in dict(EXPIRY_CHOICES):
+        raise Fail("choose when the certificate expires")
+    return exp
 
 
 def row(label, body, help_=""):
@@ -3125,7 +3628,7 @@ class AdminHandler(BaseHandler):
         m = re.search(r"(?:^|;\s*)rk_theme=(light|dark)\b", self.headers.get("Cookie", ""))
         return m.group(1) if m else "auto"
 
-    def page(self, title, body, s=None, code=200, headers=(), on=""):
+    def page(self, title, body, s=None, code=200, headers=()):
         nonce = secrets.token_urlsafe(16)
         th = self.theme()
         nav = f'<span class="brand">{esc(APP_TITLE)}</span>'
@@ -3139,7 +3642,7 @@ class AdminHandler(BaseHandler):
         if s:
             nav += (f'<form class="inline" method="post" action="/logout">{self.csrf_field(s)}'
                     '<button class="link">Log out</button></form>')
-        foot = (f'<footer><span>{esc(APP_TITLE)} key server &middot; {len(client_names())} server(s)</span>'
+        foot = (f'<footer><span>{esc(APP_TITLE)} key server &middot; {len(client_names())} server{'' if len(client_names()) == 1 else 's'}</span>'
                 f'<span>API port {esc(os.environ.get("PORT", "8443"))} &middot; web UI port {esc(os.environ.get("ADMIN_PORT", "8444"))}</span></footer>'
                 if s else "")
         doc = (f'<!DOCTYPE html><html lang="en"{"" if th == "auto" else f" data-theme={th}"}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -3190,10 +3693,16 @@ class AdminHandler(BaseHandler):
                'function el(t,a){var e=document.createElement(t);for(var k in a)e.setAttribute(k,a[k]);return e;}'
                'function approvers(w){var f=w.closest("form"),p=w.dataset.p,sel=w.querySelector("select"),box=w.querySelector(".dusers"),pk=w.querySelector(".dpick"),d=w.closest("details");'
                'function ch(){return f.querySelector("[name="+w.dataset.chan+"]");}'
+               'function dm(){var t=f.querySelector("[name="+w.dataset.svc+"_to]");return !!t&&t.value==="dm";}'
+               'function cv(){return dm()?"":ch().value.trim();}'
                'function rows(){return [].slice.call(box.querySelectorAll(".duser"));}'
-               'function idof(r){return r.querySelector(".uid").value.trim();}'
+               'function norm(v){return v.trim().replace(/^<@!?/,"").replace(/>$/,"");}'
+               'function idof(r){return norm(r.querySelector(".uid").value);}'
+               # an ID listed twice: marked, and the form can't be saved until one goes
+               'function dups(){var seen={};rows().forEach(function(r){var i=r.querySelector(".uid"),id=idof(r),dup=!!id&&!!seen[id];'
+               'i.setCustomValidity(dup?"Already listed above: remove one of them":"");i.classList.toggle("dup",dup);i.title=dup?"Already listed above":"";if(id)seen[id]=1;});}'
                'function has(id){return rows().some(function(r){return idof(r)===id;});}'
-               'function tick(){if(pk)pk.querySelectorAll("input[type=checkbox]").forEach(function(c){c.checked=has(c.value);});}'
+               'function tick(){dups();if(pk)pk.querySelectorAll("input[type=checkbox]").forEach(function(c){c.checked=has(c.value);});}'
                'function add(id,note){var r=el("div",{"class":"duser"}),i=el("input",{type:"text",name:p+"uid","class":"mono uid",placeholder:"user ID","aria-label":"User ID",autocomplete:"off"}),'
                'n=el("input",{type:"text",name:p+"note","class":"note",maxlength:"60",placeholder:"comment (who it is)","aria-label":"Comment",autocomplete:"off"}),x=el("button",{type:"button","class":"x",title:"Remove","aria-label":"Remove"});'
                'i.value=id||"";n.value=note||"";x.innerHTML="&times;";r.appendChild(i);r.appendChild(n);r.appendChild(x);box.insertBefore(r,box.querySelector(".dadd"));return r;}'
@@ -3201,22 +3710,28 @@ class AdminHandler(BaseHandler):
                'box.addEventListener("click",function(e){var t=e.target;if(t.classList.contains("x")){t.closest(".duser").remove();tick();}'
                'else if(t.classList.contains("dadd")){(blank()||add("","")).querySelector("input").focus();}});'
                'box.addEventListener("input",tick);'
-               'function show(){var on=sel.value==="users";box.hidden=!on;if(pk)pk.hidden=!on;if(on&&!rows().length)add("","");if(on&&pk&&(!d||d.open)&&!w.closest("[hidden]")&&pk.dataset.ch!==ch().value)load();}'
-               'function load(){var c=ch().value.trim();pk.dataset.ch=c;if(!c){pk.innerHTML="<span class=help>Enter the channel first, then the list of its people loads.</span>";return;}'
-               'pk.innerHTML="<span class=help>Loading the channel&#39;s people&hellip;</span>";'
+               'function show(){var on=sel.value==="users";box.hidden=!on;if(pk)pk.hidden=!on;if(on&&!rows().length)add("","");if(on&&pk&&(!d||d.open)&&!w.closest("[hidden]")&&pk.dataset.ch!==(dm()?"@dm":cv()))load();}'
+               'function load(){var c=cv();pk.dataset.ch=dm()?"@dm":c;if(!c&&!dm()){pk.innerHTML="<span class=help>Enter the channel first, then the list of its people loads.</span>";return;}'
+               'pk.innerHTML="<span class=help>Loading the list of people&hellip;</span>";'
                'fetch("/chat-members?svc="+w.dataset.svc+"&channel="+encodeURIComponent(c)+"&name="+encodeURIComponent(w.dataset.for),{credentials:"same-origin",cache:"no-store"}).then(function(r){return r.json();}).then(function(j){'
                'pk.innerHTML="";if(j.error){pk.innerHTML="<span class=bad></span>";pk.firstChild.textContent=j.error;return;}'
                'if(j.members.length){var h=el("span",{"class":"help"});h.textContent="People (tick to add):";pk.appendChild(h);}'
                'j.members.forEach(function(m){var l=el("label",{}),c=el("input",{type:"checkbox",value:m.id});'
                'c.checked=has(m.id);c.onchange=function(){if(c.checked){if(!has(m.id)){var b=blank();if(b){b.querySelector(".uid").value=m.id;b.querySelector(".note").value=m.name;}else add(m.id,m.name);}}'
-               'else rows().forEach(function(r){if(idof(r)===m.id)r.remove();});};'
+               'else rows().forEach(function(r){if(idof(r)===m.id)r.remove();});dups();};'
                'l.appendChild(c);l.appendChild(document.createTextNode(" "+m.name));pk.appendChild(l);});'
-               'if(!j.members.length)pk.innerHTML="<span class=help>Nobody found to list: Add a user ID instead.</span>";'
-               'if(j.note){var n=el("span",{"class":"help"});n.textContent=j.note;pk.appendChild(n);}'
+               'if(!j.members.length&&!j.note)pk.innerHTML="<span class=help>Nobody found to list: Add a user ID instead.</span>";'
+               'if(j.note){var n=el("span",{"class":"help warn"});n.textContent=j.note;pk.appendChild(n);}'
                '}).catch(function(){pk.innerHTML="<span class=bad>Could not load the list of people.</span>";});}'
-               'sel.addEventListener("change",show);f.addEventListener("change",function(e){if(e.target===ch()&&sel.value==="users"&&pk)load();});'
+               'sel.addEventListener("change",show);f.addEventListener("change",function(e){if(e.target===ch()&&!dm()&&sel.value==="users"&&pk)load();});'
                'w.addEventListener("rk-show",show);if(d)d.addEventListener("toggle",function(){if(d.open)show();});show();}'
                'document.querySelectorAll(".approvers").forEach(approvers);'
+               # a chat's Send requests to: direct messages need no channel, and go to listed people only
+               'document.querySelectorAll("select.chatto").forEach(function(s){var sec=s.closest(".ifsvc");function t(){var on=s.value==="dm";'
+               'sec.querySelectorAll(".ifchan").forEach(function(e){e.hidden=on;});'
+               'sec.querySelectorAll(".approvers").forEach(function(a){var w=a.querySelector(".who");w.hidden=on;'
+               'if(on){var x=w.querySelector("select");if(x.value!=="users")x.value="users";}a.dispatchEvent(new Event("rk-show"));});}'
+               's.addEventListener("change",t);t();});'
                # a server's fold: per kind, Approve in and Wait only after approval; a chat's section only while a kind that asks ticks it
                'document.querySelectorAll(".srvset form").forEach(function(f){var u=f.querySelector("[name=approval]"),r=f.querySelector("[name=auto]");'
                'function t(){var on={unlock:u.value==="1",renew:r.value==="0"},used={},any=false;'
@@ -3224,7 +3739,7 @@ class AdminHandler(BaseHandler):
                'if(on[k])f.querySelectorAll("[name=p_"+k+"]:checked").forEach(function(c){used[c.value]=1;});});'
                'f.querySelectorAll(".ifsvc").forEach(function(e){var s=!!used[e.dataset.svc],was=e.hidden;if(s)any=true;e.hidden=!s;'
                'if(was&&s)e.querySelectorAll(".approvers").forEach(function(a){a.dispatchEvent(new Event("rk-show"));});});'
-               'f.querySelectorAll(".ifchat").forEach(function(e){e.hidden=!any;});}'
+               '}'
                'f.addEventListener("change",t);t();});'
                # selects with a Custom choice show their extra field only then
                'document.querySelectorAll("select[data-custom]").forEach(function(s){var x=document.getElementById(s.dataset.custom);'
@@ -3244,31 +3759,54 @@ class AdminHandler(BaseHandler):
                'function rkfade(m){var t,go=function(){t=setTimeout(function(){m.classList.add("fade");setTimeout(function(){m.remove();},500);},4000);};'
                'm.addEventListener("mouseenter",function(){clearTimeout(t);m.classList.remove("fade");});m.addEventListener("mouseleave",go);go();}'
                'document.querySelectorAll(".msg.ok").forEach(rkfade);'
-               # a server's settings: Save only after a change, in the background (the card's summary updates); Cancel undoes and closes
-               'document.querySelectorAll(".srvset form").forEach(function(f){var d=f.closest("details"),sv=f.querySelector("button.save"),cc=f.querySelector("button.cancel"),'
-               'boxes=[].slice.call(f.querySelectorAll(".dusers")),rows0=boxes.map(function(b){return b.innerHTML;}),out=f.querySelector(".savemsg"),sd=f.querySelector(".saved"),sdt=null;if(!sv)return;'
-               'function saved(t){sd.textContent=(t||"Saved.").replace(/\\.$/,"");sd.classList.add("on");clearTimeout(sdt);sdt=setTimeout(function(){sd.classList.remove("on");},2000);}'
-               'function ser(){var p=new URLSearchParams(new FormData(f));p.delete("csrf");return p.toString();}'
-               'var base=ser();function upd(){sv.disabled=ser()===base;}'
-               'f.addEventListener("input",upd);f.addEventListener("change",upd);f.addEventListener("click",function(){setTimeout(upd,0);});'
-               'function commit(){f.querySelectorAll("input").forEach(function(i){if(i.type==="checkbox")i.defaultChecked=i.checked;'
-               'else if(i.type==="password")i.value="";else if(i.type!=="hidden")i.defaultValue=i.value;});'
-               'f.querySelectorAll("option").forEach(function(o){o.defaultSelected=o.selected;});rows0=boxes.map(function(b){return b.innerHTML;});base=ser();upd();}'
-               'function refresh(){f.querySelectorAll("select").forEach(function(e){e.dispatchEvent(new Event("change",{bubbles:true}));});}'
+               # settings forms (class setform): what they hold, and Reset filling in data-defaults ({name: value or [checked values]})
+               'function rkser(f){var p=new URLSearchParams(new FormData(f));p.delete("csrf");return p.toString();}'
+               'function rkis(e,v){return e.type==="checkbox"||e.type==="radio"?e.checked===(Array.isArray(v)?v.indexOf(e.value)>=0:e.value===v):e.value===v;}'
+               'function rkfields(f,k){return [].slice.call(f.querySelectorAll("[name=\\""+k+"\\"]"));}'
+               'function rkisdef(f,d){return Object.keys(d).every(function(k){return rkfields(f,k).every(function(e){return rkis(e,d[k]);});});}'
+               'function rkapply(f,d){Object.keys(d).forEach(function(k){rkfields(f,k).forEach(function(e){if(rkis(e,d[k]))return;'
+               'if(e.type==="checkbox"||e.type==="radio")e.checked=!e.checked;else e.value=d[k];e.dispatchEvent(new Event("change",{bubbles:true}));});});}'
+               # Global settings sections: Save and Cancel only after a change; Reset only when not at the defaults already
+               'document.querySelectorAll("form.setform").forEach(function(f){if(f.closest(".srvset"))return;'
+               'var d=JSON.parse(f.dataset.defaults||"{}"),sv=f.querySelector("button.save"),cc=f.querySelector("button.cancel"),rs=f.querySelector("button.reset"),base=rkser(f);'
+               'if(!sv)return;function upd(){var ch=rkser(f)!==base;sv.disabled=!ch;cc.disabled=!ch;if(rs)rs.disabled=rkisdef(f,d);}'
+               'f.addEventListener("input",upd);f.addEventListener("change",upd);'
+               'cc.addEventListener("click",function(){f.reset();upd();});if(rs)rs.addEventListener("click",function(){rkapply(f,d);upd();});upd();});'
+               # a server's settings, in sections (Unlock, Renewal, each chat): each has its own Save (only its own
+               # fields are sent and saved, in the background; the card's summary updates), Cancel (back to what is saved) and Reset
+               'document.querySelectorAll(".srvset form").forEach(function(f){var d=f.closest("details"),dd=JSON.parse(f.dataset.defaults||"{}");'
                'function regrid(){fetch("/",{credentials:"same-origin",cache:"no-store"}).then(function(r){return r.text();}).then(function(t){'
                'var n=new DOMParser().parseFromString(t,"text/html").getElementById(d.id);if(!n)return;'
                'var g=n.closest(".card").querySelector(".grid"),o=d.closest(".card").querySelector(".grid");if(g&&o)o.replaceWith(document.importNode(g,true));});}'
-               'f.addEventListener("submit",function(e){if(e.submitter&&e.submitter.hasAttribute("data-ajax"))return;e.preventDefault();'
-               'if(ser()===base)return;sv.disabled=true;var p=new URLSearchParams(new FormData(f));p.set("ajax","1");'
+               'f.addEventListener("submit",function(e){e.preventDefault();});'
+               'var secs=[].slice.call(f.querySelectorAll(".setsec")).map(function(sec){'
+               'var sv=sec.querySelector("button.save"),cc=sec.querySelector("button.cancel"),rs=sec.querySelector("button.reset"),out=sec.querySelector(".savemsg"),'
+               'sd=sec.querySelector(".saved"),sdt=null,boxes=[].slice.call(sec.querySelectorAll(".dusers")),rows0=boxes.map(function(b){return b.innerHTML;});'
+               'function mine(){var n={};sec.querySelectorAll("[name]").forEach(function(e){n[e.name]=1;});return n;}'
+               'function defs(){var n=mine(),o={};Object.keys(dd).forEach(function(k){if(n[k])o[k]=dd[k];});return o;}'
+               'function ser(){var n=mine(),p=new URLSearchParams();new FormData(f).forEach(function(v,k){if(n[k])p.append(k,v);});return p.toString();}'
+               'var base=ser();function upd(){var ch=ser()!==base;sv.disabled=!ch;cc.disabled=!ch;if(rs)rs.disabled=rkisdef(f,defs());}'
+               'function saved(t){sd.textContent=(t||"Saved.").replace(/\\.$/,"");sd.classList.add("on");clearTimeout(sdt);sdt=setTimeout(function(){sd.classList.remove("on");},2000);}'
+               'function commit(){sec.querySelectorAll("input").forEach(function(i){if(i.type==="checkbox"||i.type==="radio")i.defaultChecked=i.checked;'
+               'else if(i.type!=="hidden")i.defaultValue=i.value;});sec.querySelectorAll("option").forEach(function(o){o.defaultSelected=o.selected;});'
+               'rows0=boxes.map(function(b){return b.innerHTML;});base=ser();upd();}'
+               'sv.addEventListener("click",function(){var bad=[].filter.call(sec.querySelectorAll("input,select"),function(e){return !e.checkValidity();})[0];'
+               'if(bad){if(bad.closest("[hidden]"))rkmsg(out,"err",bad.validationMessage);else bad.reportValidity();return;}'
+               'sv.disabled=true;var n=mine(),p=new URLSearchParams();new FormData(f).forEach(function(v,k){if(n[k]||k==="csrf"||k==="name")p.append(k,v);});'
+               'p.set("section",sec.dataset.sec);p.set("ajax","1");'
                'fetch(f.action,{method:"POST",body:p,credentials:"same-origin"}).then(function(r){return r.json();}).then(function(j){'
-               'if(j.kind==="ok"){out.innerHTML="";saved(j.text);commit();regrid();}else{rkmsg(out,j.kind,j.text);upd();}})'
-               '.catch(function(){rkmsg(out,"err","No answer from the key server.");upd();});});'
-               'cc.addEventListener("click",function(){f.reset();boxes.forEach(function(b,i){b.innerHTML=rows0[i];});refresh();out.innerHTML="";'
-               'f.querySelectorAll(".ajaxmsg").forEach(function(x){x.innerHTML="";});upd();d.open=false;'
-               'if(location.hash==="#"+d.id)history.replaceState(null,"","/#servers");});upd();});'
+               'if(j.kind==="err"){rkmsg(out,"err",j.text);upd();return;}if(j.kind==="ok"){out.innerHTML="";saved(j.text);}else rkmsg(out,j.kind,j.text,"Saved");'
+               'commit();regrid();}).catch(function(){rkmsg(out,"err","No answer from the key server.");upd();});});'
+               'cc.addEventListener("click",function(){sec.querySelectorAll("input").forEach(function(i){if(i.type==="checkbox"||i.type==="radio")i.checked=i.defaultChecked;'
+               'else if(i.type!=="hidden")i.value=i.defaultValue;});sec.querySelectorAll("option").forEach(function(o){o.selected=o.defaultSelected;});'
+               'boxes.forEach(function(b,i){b.innerHTML=rows0[i];});sec.querySelectorAll("select").forEach(function(e){e.dispatchEvent(new Event("change",{bubbles:true}));});'
+               'out.innerHTML="";sec.querySelectorAll(".ajaxmsg").forEach(function(x){x.innerHTML="";});upd();});'
+               'if(rs)rs.addEventListener("click",function(){rkapply(f,defs());upd();});return upd;});'
+               'function all(){secs.forEach(function(u){u();});}'
+               'f.addEventListener("input",all);f.addEventListener("change",all);f.addEventListener("click",function(){setTimeout(all,0);});all();});'
                # buttons with data-ajax: post their form in the background (nothing typed is lost), show the answer below
                'document.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest("button[data-ajax]");if(!b)return;e.preventDefault();'
-               'var f=b.form,box=b.closest("dd").querySelector(".ajaxmsg"),p=new URLSearchParams(new FormData(f));p.set("ajax","1");b.disabled=true;'
+               'var f=b.form,box=b.closest("dd").querySelector(".ajaxmsg"),p=new URLSearchParams(new FormData(f));if(b.name)p.set(b.name,b.value);p.set("ajax","1");b.disabled=true;'
                'var show=function(k,t){rkmsg(box,k,t,k==="err"?"Failed":"Done");};'
                'fetch(b.formAction,{method:"POST",body:p,credentials:"same-origin"}).then(function(r){return r.json();})'
                '.then(function(j){show(j.kind,j.text);}).catch(function(){show("err","No answer from the key server.");})'
@@ -3319,6 +3857,22 @@ class AdminHandler(BaseHandler):
             *headers])
 
     def banner(self, s):
+        return self.lock_banner(s, getattr(self, "lock_err", "")) + self.temp_banner(s)
+
+    def lock_banner(self, s, err=""):
+        """Locked (key server passphrase set, restarted): the Unlock form, on every page."""
+        if not s or not vault_locked():
+            return ""
+        return (f'<form method="post" action="/vault-unlock" class="msg err" role="alert">{self.csrf_field(s)}<i>&#10005;</i>'
+                '<div class="grow"><b>Locked: Unraid servers get no passphrase until you unlock the key server</b><br>'
+                'It has a key server passphrase and was restarted, so it can\'t open the stored passphrases. Unraid servers '
+                'that ask meanwhile are told it is locked and keep asking (up to their unlock wait).'
+                + (f'<br><b>{esc(err)}</b>' if err else '')
+                + '<span class="row" style="margin-top:6px"><input type="password" name="pw" aria-label="Key server passphrase" '
+                'placeholder="key server passphrase" autocomplete="current-password" required autofocus> <button class="small">Unlock</button></span>'
+                '</div></form>')
+
+    def temp_banner(self, s):
         if not s or not admin_password_temporary():
             return ""
         return ('<div class="msg warn"><i>!</i><div><b>Temporary password</b><br>A new one is made every time the container '
@@ -3347,97 +3901,159 @@ class AdminHandler(BaseHandler):
     def server_settings(self, s, cn, m, note=None):
         """A server's own settings, folded into its card (opened by Server settings… in its menu, or #set-NAME), in
         sections: Unlock, Renewal (each: automatic or after approval, where, how long), one per chat service ticked
-        by either, and Messages. note: (text, kind) after a save or a test: kind err (not saved), ok, info."""
+        by either (with its own Delete after). note: (text, kind) after a save or a test: kind err (not saved), ok, info."""
         gate, auto = bool(m.get("unlock_approval")), m.get("auto_renew", True)
-        sel = lambda on: " selected" if on else ""
         text, kind = (note + ("err",))[:2] if note else ("", "")
         head = {"err": "Not saved", "ok": "Done", "info": "Saved"}.get(kind, "")
-        km, c = keep_minutes(m), esc(cn)
+        c = esc(cn)
 
-        def kind_rows(k, label, on_name, on, opts, intro):
+        def kind_rows(k, label, on_name, opts, intro):
             here = places(m, k)
             boxes = "".join(
                 f'<label{"" if w == "web" or SERVICES[w].configured() else " class=mute"}><input type="checkbox" name="p_{k}" value="{w}"'
                 f'{" checked" if w in here else ""}{"" if w == "web" or SERVICES[w].configured() or w in here else " disabled"}> '
                 f'{"This web page" if w == "web" else SERVICES[w].label}</label> ' for w in PLACES)
             unset = [SERVICES[w].label for w in SERVICES if not SERVICES[w].configured()]
-            return (f'<div class="subsec{" first" if k == "unlock" else ""}">{label}</div><div class="intro">{intro}</div>'
+            return (f'<div class="setsec" data-sec="{k}"><div class="subsec{" first" if k == "unlock" else ""}">{label}</div><div class="intro">{intro}</div>'
                     + row(f'<label for="{k}-{c}">{label}:</label>',
                           f'<select id="{k}-{c}" name="{on_name}" data-kind="{k}">{opts}</select>')
                     + f'<div class="if-{k}">'
                     + row("Approve in:", f'<span class="row places">{boxes}</span>',
-                          "where Approve and Deny are offered (at least one); the key server's command line can always decide"
-                          + (f". {', '.join(unset)}: set up its bot under <a href=\"#settings\">Global settings</a> first" if unset else ""))
+                          "at least one; the key server's command line can always approve or deny too"
+                          + (f". {and_list(unset)} {'needs its bot' if len(unset) == 1 else 'need their bots'} set up under "
+                             f'<a href="#settings">Global settings</a> first' if unset else ""))
                     + row(f'<label for="w{k}-{c}">Wait for approval:</label>',
                           f'<span class="row"><input type="number" id="w{k}-{c}" name="wait_{k}" min="{APPROVAL_MIN}" max="{APPROVAL_MAX}" '
                           f'value="{approval_minutes(cn, k)}" required> minutes</span>',
-                          f"{APPROVAL_MIN} to {APPROVAL_MAX}. Its plugin is told, and keeps asking that long; then the request expires"
-                          + (": the array waits for its passphrase as usual" if k == "unlock" else ", and it asks again at its next daily check"))
-                    + '</div>')
+                          f"{APPROVAL_MIN} to {APPROVAL_MAX}. Its plugin keeps asking that long, then the request expires"
+                          + (" and the array waits for its passphrase as usual" if k == "unlock" else "; it asks again at its next daily check"))
+                    + '</div>' + self.secbar() + '</div>')
 
         out = (f'<details class="srvset" id="set-{esc(quote(cn))}"{" open" if note else ""}><summary>Server settings</summary>'
-               f'<form method="post" action="/server-settings">{self.csrf_field(s)}<input type="hidden" name="name" value="{c}">'
+               + setform("/server-settings", self.csrf_field(s), {
+                   "approval": "0", "auto": "1", "p_unlock": ["web"], "p_renew": ["web"],
+                   "wait_unlock": str(approval_minutes(None, "unlock")), "wait_renew": str(approval_minutes(None, "renew")),
+                   **{f"{k}_{x}": v for k in SERVICES for x, v in (("to", "channel"), ("chan", ""), ("who", "any"), ("rsame", "same"),
+                                                                    ("rchan", ""), ("r_who", "any"), ("keep", "0"))}})
+               + f'<input type="hidden" name="name" value="{c}">'
                + (msg(kind, head, text) if note else "")
-               + kind_rows("unlock", "Unlock", "approval", gate,
+               + kind_rows("unlock", "Unlock", "approval",
                            f'<option value="0"{sel(not gate)}>Automatically</option><option value="1"{sel(gate)}>Only after approval</option>',
-                           "What happens when this server asks for its passphrase (at boot, or Verify / Test in its plugin).")
-               + kind_rows("renew", "Renewal", "auto", not auto,
+                           "When this server asks for its passphrase: at boot, or Verify passphrase / Fetch and unlock now in its plugin.")
+               + kind_rows("renew", "Renewal", "auto",
                            f'<option value="1"{sel(auto)}>Automatically, in its last days</option><option value="0"{sel(not auto)}>Only after approval</option>',
-                           f"Its certificate renews in its last {renew_window(m)} days (same key and passphrase, no re-pairing). After "
-                           "approval: its plugin asks, and waits for Approve; Renew on its card allows it any time."))
+                           f"Its certificate renews in its last {renew_window(m)} days, with the same key and passphrase and no re-pairing. "
+                           "Only after approval: its plugin asks and waits for Approve. Renew on its card allows a renewal any time."))
         for key, svc in SERVICES.items():
             cfg = chat_cfg(m, key)
             r = cfg.get("renew") or {}
-            out += (f'<div class="ifsvc" data-svc="{key}"><div class="subsec">{svc.label}</div><div class="intro">Requests ticked for '
-                    f'{svc.label} above are posted here with Approve and Deny buttons. Bot: {svc.status()}.</div>'
+            dm, hid = bool(cfg.get("dm")), (" hidden" if cfg.get("dm") else "")
+            out += (f'<div class="ifsvc setsec" data-svc="{key}" data-sec="{key}"><div class="subsec">{svc.label}</div><div class="intro">With {svc.label} '
+                    f'ticked under Approve in, requests are posted here with Approve and Deny buttons. Bot: {svc.status()}.</div>'
                     + self.chat_howto(key)
+                    + row(f'<label for="{key}t-{c}">Send requests to:</label>',
+                          f'<select id="{key}t-{c}" name="{key}_to" class="chatto"><option value="channel"{sel(not dm)}>A channel</option>'
+                          f'<option value="dm"{sel(dm)}>Each approver, in a direct message</option></select>',
+                          "Direct message: " + svc.dm_hint + ". The first answer counts; the other messages then show the outcome")
+                    + f'<div class="ifchan"{hid}>'
                     + row(f'<label for="{key}c-{c}">Channel:</label>',
                           f'<input type="text" id="{key}c-{c}" name="{key}_chan" value="{esc(cfg.get("channel", ""))}" class="mono" autocomplete="off" '
-                          f'placeholder="{"chat ID" if key == "telegram" else "channel ID"}">', svc.target_hint)
+                          f'placeholder="{"chat ID" if key == "telegram" else "channel ID"}">', svc.target_hint) + '</div>'
                     + self.approvers(cn, key, f"{key}_", cfg)
                     + row(f'<label for="{key}r-{c}">Renewal requests:</label>',
                           f'<select id="{key}r-{c}" name="{key}_rsame" data-custom="{key}rx-{c}" data-when="other">'
-                          f'<option value="same"{sel(not r)}>In the same channel</option><option value="other"{sel(r)}>In another channel</option></select>')
+                          f'<option value="same"{sel(not r)}>Like the passphrase requests</option><option value="other"{sel(r)}>Elsewhere</option></select>',
+                          "Elsewhere: a different channel, or different approvers")
                     + f'<div id="{key}rx-{c}"{"" if r else " hidden"}>'
+                    + f'<div class="ifchan"{hid}>'
                     + row(f'<label for="{key}rc-{c}">Renewals\' channel:</label>',
-                          f'<input type="text" id="{key}rc-{c}" name="{key}_rchan" value="{esc(r.get("channel", ""))}" class="mono" autocomplete="off">')
+                          f'<input type="text" id="{key}rc-{c}" name="{key}_rchan" value="{esc(r.get("channel", ""))}" class="mono" autocomplete="off">') + '</div>'
                     + self.approvers(cn, key, f"{key}_r_", r, renew=True) + '</div>'
                     + row("&nbsp;", f'<div class="buttons"><button formaction="/chat-test" name="svc" value="{key}" data-ajax>Send a test message</button></div>'
-                          '<div class="ajaxmsg"></div>', "uses the channel and people above as they are now, without saving them")
-                    + '</div>')
-        out += ('<div class="ifchat"><div class="subsec">Messages</div>'
-                + row(f'<label for="dk-{c}">Delete the bots\' messages after:</label>',
-                      f'<span class="row"><select id="dk-{c}" name="dkeep" data-custom="dkm-{c}">'
-                      + "".join(f'<option value="{v}"{sel(str(km) == v)}>{t}</option>' for v, t in KEEP_CHOICES)
-                      + f'<option value="custom"{sel(str(km) not in dict(KEEP_CHOICES))}>Custom&hellip;</option></select> '
-                      f'<span id="dkm-{c}" class="row"{"" if str(km) not in dict(KEEP_CHOICES) else " hidden"}>'
-                      f'<input type="number" name="dkeepmin" min="1" max="{KEEP_MAX}" value="{km if km else 30}" aria-label="Minutes"> minutes</span></span>',
-                      "its requests, tests and confirmations, checked every minute: a request's message goes that long after "
-                      "it's answered or ends; an open one always stays")
-                + row("&nbsp;", '<div class="buttons"><button formaction="/chat-clear" data-ajax>Delete the bots\' messages now</button></div>'
-                      '<div class="ajaxmsg"></div>') + '</div>'
-                + '<div class="subsec savebar"></div>'
-                + row("&nbsp;", '<div class="buttons"><button class="save">Save</button>'
-                      '<button type="button" class="cancel">Cancel</button><span class="saved" role="status" aria-live="polite"></span></div>'
-                      '<div class="savemsg"></div>')
-                + '</form></details>')
+                          '<div class="ajaxmsg"></div>', "uses the settings above as they are now, without saving them")
+                    + self.keep_rows(c, key, keep_minutes(m, key))
+                    + self.secbar() + '</div>')
+        out += '</form></details>'
+
         return out
+
+    @staticmethod
+    def keep_rows(c, key, km):
+        """A chat's Delete the bot's messages after (fields {key}_keep, {key}_keepmin) and its Delete now."""
+        custom = str(km) not in dict(KEEP_CHOICES)
+        return (row(f'<label for="{key}k-{c}">Delete the bot\'s messages after:</label>',
+                    f'<span class="row"><select id="{key}k-{c}" name="{key}_keep" data-custom="{key}km-{c}">'
+                    + "".join(f'<option value="{v}"{sel(str(km) == v)}>{t}</option>' for v, t in KEEP_CHOICES)
+                    + f'<option value="custom"{sel(custom)}>Custom&hellip;</option></select> '
+                    f'<span id="{key}km-{c}" class="row"{"" if custom else " hidden"}>'
+                    f'<input type="number" name="{key}_keepmin" min="1" max="{KEEP_MAX}" value="{km if km else 30}" aria-label="Minutes"> minutes</span></span>',
+                    "this server's requests, tests and confirmations: each goes that long after it's answered or ends; "
+                    "a request still open always stays")
+                + row("&nbsp;", f'<div class="buttons"><button formaction="/chat-clear" name="svc" value="{key}" data-ajax>Delete the bot\'s '
+                      'messages now</button></div><div class="ajaxmsg"></div>'))
+
+    def save_section(self, n, sec, f, people):
+        """Save one section of a server's settings: unlock or renew (automatic or after approval, where, how long),
+        or a chat (discord, slack, telegram). Returns (kind, text) for the page."""
+        m = meta(n)
+        asks = lambda m_: {k for k, on in (("unlock", m_.get("unlock_approval")), ("renew", not m_.get("auto_renew", True))) if on}
+        if sec in KINDS:
+            label = KIND_TITLE[sec]
+            gate = f.get("approval") == "1" if sec == "unlock" else bool(m.get("unlock_approval"))
+            auto = f.get("auto") != "0" if sec == "renew" else m.get("auto_renew", True)
+            on = gate if sec == "unlock" else not auto
+            where = self.multi.get(f"p_{sec}", [])
+            if on and not where:
+                raise Fail(f"{label}, approve in: tick at least one place")
+            set_server_settings(n, gate, auto, {sec: f.get(f"wait_{sec}", "")} if on else {}, {sec: where} if on else None)
+            unset = [SERVICES[w].label for w in (where if on else []) if w in SERVICES and not chat_target(meta(n), w, sec)[0]]
+            if unset:
+                return "info", (f"Now set {and_list(unset)} below (its channel, or direct messages) and Save it there: "
+                                "until then nothing is posted there.")
+            return "ok", "Saved."
+        if sec in SERVICES:
+            key, svc = sec, SERVICES[sec]
+            dm = f.get(f"{key}_to") == "dm"
+            chan = DM if dm else f.get(f"{key}_chan", "").strip()
+            keep = keep_field(f, key)
+            if not chan:
+                if any(key in places(m, k) for k in asks(m)):
+                    raise Fail(f"{svc.label}: enter the channel (or untick {svc.label} under Approve in, and Save that first)")
+                set_server_chat(n, key, "")
+                set_keep_minutes(n, keep, key)
+                return "ok", "Saved: off."
+            renew = None
+            if f.get(f"{key}_rsame") == "other":
+                if not dm and not f.get(f"{key}_rchan", "").strip():
+                    raise Fail(f"{svc.label}: enter the renewals' channel (or choose Like the passphrase requests)")
+                renew = (DM if dm else f[f"{key}_rchan"],) + people(f"{key}_r_", dm)
+            set_server_chat(n, key, chan, *people(f"{key}_", dm), renew=renew)
+            set_keep_minutes(n, keep, key)
+            return "ok", "Saved."
+        raise Fail(f"no such section: {sec}")
+
+    @staticmethod
+    def secbar(reset=True):
+        """A section's own Save (only after a change), Cancel (back to what is saved) and Reset (fill in the defaults)."""
+        return (row("&nbsp;", '<div class="buttons"><button type="button" class="save">Save</button><button type="button" class="cancel">Cancel</button>'
+                    + ('<button type="button" class="reset" title="Fill in the defaults (not saved until you press Save)">Reset to defaults</button>'
+                       if reset else "")
+                    + '<span class="saved" role="status" aria-live="polite"></span></div><div class="savemsg"></div>'))
 
     def approvers(self, cn, key, p, cfg, renew=False):
         """Who can approve in one chat: anyone, or rows of user ID + comment (with a member list where the service has
         one). Field names start with p ({p}who, {p}uid, {p}note)."""
         svc, users, notes = SERVICES[key], cfg.get("users", []), cfg.get("notes", {})
-        sel = lambda on: " selected" if on else ""
         return row(f'<label for="{p}w-{esc(cn)}">{"Who can approve renewals" if renew else "Who can approve"}:</label>',
                    f'<div class="approvers" data-p="{p}" data-svc="{key}" data-for="{esc(cn)}" data-chan="{p.removesuffix("r_") + ("r" if renew else "")}chan">'
-                   f'<span class="row"><select id="{p}w-{esc(cn)}" name="{p}who"><option value="any"{sel(not users)}>Anyone in the channel</option>'
+                   f'<span class="row who"{" hidden" if cfg.get("dm") else ""}><select id="{p}w-{esc(cn)}" name="{p}who"><option value="any"{sel(not users)}>Anyone in the channel</option>'
                    f'<option value="users"{sel(users)}>Only these users</option></select></span>'
                    f'<div class="dusers"{"" if users else " hidden"}>'
                    + "".join(self.duser_row(p, u, notes.get(u, "")) for u in users)
                    + '<button type="button" class="small dadd">Add a user ID</button></div>'
                    + ('<div class="dpick" hidden></div>' if svc.picker else "") + '</div>',
-                   ("only these users: one per row, with a comment to tell them apart; &times; removes one. "
-                    + ("Tick people in the list to add them, or Add a user ID. " if svc.picker else "")
+                   ("Only these users: one per row, with a comment to tell them apart; &times; removes one. "
+                    + ("Tick people in the list, or Add a user ID: " if svc.picker else "")
                     + f"{svc.user_hint}. Anyone else who presses a button is told it doesn't count"))
 
     @staticmethod
@@ -3457,11 +4073,15 @@ class AdminHandler(BaseHandler):
                         'Right-click the channel for this server\'s requests, <b>Copy Channel ID</b>, paste it under Channel. A private '
                         'channel: give the bot access first (channel settings, Permissions: View Channel, Send Messages, Read Message History).',
                         'Who can approve: anyone in the channel, or only the people you tick in the list (right-click someone, '
-                        '<b>Copy User ID</b>, for anyone not listed).'],
+                        '<b>Copy User ID</b>, for anyone not listed).',
+                        'Or, under Send requests to, <b>Each approver, in a direct message</b>: no channel; the bot writes to each '
+                        'listed person. They must share a Discord server with the bot and allow direct messages from its members.'],
             "slack": ['Set up the app once, under <a href="#settings">Global settings</a>, Slack.',
                       'In the channel for this server\'s requests, invite the app: <span class="mono">/invite @your-app</span>.',
                       'The channel\'s ID: click its name, <b>About</b>; it\'s at the bottom (C012ABCDEF). Paste it under Channel.',
-                      'Who can approve: anyone in the channel, or only the people you tick (their profile, ⋮, <b>Copy member ID</b> for anyone not listed).'],
+                      'Who can approve: anyone in the channel, or only the people you tick (their profile, ⋮, <b>Copy member ID</b> for anyone not listed).',
+                      'Or, under Send requests to, <b>Each approver, in a direct message</b>: no channel; the app writes to each listed '
+                      'person in its own Messages tab. It needs the <b>im:write</b> scope and the Messages Tab (Global settings, Slack).'],
             "telegram": ['Set up the bot once, under <a href="#settings">Global settings</a>, Telegram.',
                          'Add the bot to a group for this server\'s requests (or start a private chat with it: open it and press Start).',
                          'The chat ID: send a message in the group, then open <span class="mono">https://api.telegram.org/bot&lt;token&gt;/getUpdates</span> '
@@ -3469,12 +4089,15 @@ class AdminHandler(BaseHandler):
                          '(a group\'s starts with -100).',
                          'Who can approve: anyone in the chat, or only these user IDs. When someone not listed presses a button, '
                          'the key server tells them their ID and logs it: add it here.',
+                         'Or, under Send requests to, <b>Each approver, in a direct message</b>: no chat ID; the bot writes to each listed '
+                         'user ID. Each must first open the bot and press <b>Start</b> (a bot can\'t write to someone first). A user\'s ID: '
+                         '<b>@userinfobot</b> tells you yours.',
                          'Telegram lets a bot delete its messages in a group only within 48 hours.']}[key]
         return ('<details class="howto"><summary>How to set it up</summary><ol>' + "".join(f"<li>{x}</li>" for x in steps)
                 + '<li>Press <b>Send a test message</b>, then Save.</li></ol></details>')
 
     def servers_page(self, s, err="", name="", code="", pw_msg="", ca_err="", settings_open=False, appr_err="", set_err=None, disc_msg=None,
-                     hist_err=""):
+                     hist_err="", vault_msg=""):
         """The one page: a card per Unraid server, codes waiting for pickup, Add an Unraid server (one tab), and Global settings (another)."""
         cards, expired, due = "", [], []     # servers that need someone to act
         for cn in client_names():
@@ -3482,11 +4105,14 @@ class AdminHandler(BaseHandler):
             left, win, auto = days_left(m), renew_window(m), m.get("auto_renew", True)
             arg = f'{self.csrf_field(s)}<input type="hidden" name="name" value="{esc(cn)}">'
             problems = []
+            pz = pause_of(m)
             if left <= 0:
                 expired.append(cn)
                 pill = '<span class="pill bad">expired</span>'
                 problems.append('<span class="bad">The certificate has expired, so it is refused. Pair it again: New passphrase '
                                 '(in the menu), then Re-pair on that server.</span>')
+            elif pz:
+                pill = '<span class="pill bad">paused</span>'
             elif (approval(cn, "renew") or {}).get("state") == "waiting":
                 pill = '<span class="pill warn">renewal waiting for approval</span>'
             elif in_window(m) and not auto and not renewal_waiting(m):
@@ -3504,6 +4130,13 @@ class AdminHandler(BaseHandler):
                 pill = '<span class="pill warn">marked as expiring</span>'
             else:
                 pill = '<span class="pill ok">active</span>'
+            if pz:
+                problems.append(f'<span class="warn">Paused {esc(pause_text(pz))}, since {esc(stamp(pz.get("since", 0)))} '
+                                f'({esc(pz.get("by", "?"))}). Its requests (passphrase, check, renewal) are refused as paused, and its '
+                                'plugin stops asking until its next start; after resuming, use Fetch and unlock now there.'
+                                + (' It resumes on its own when the time is up.' if pz["until"] else '') + '</span>'
+                                f'<form class="inline" method="post" action="/pause">{arg}<input type="hidden" name="minutes" value="resume">'
+                                '<button class="small">Resume now</button></form>')
             if renewal_pending(m):
                 problems.append('<span class="warn">Renewal allowed, after approval (its renewals need it): its plugin asks at its next '
                                 'daily check (or Renew certificate in its plugin), and the request waits for Approve.</span>'
@@ -3517,9 +4150,10 @@ class AdminHandler(BaseHandler):
             gate = bool(m.get("unlock_approval"))
             renew_note = ('renewed, not used yet' if m.get("old_serial") and not renewal_waiting(m)
                           else f'renews on its own in its last {win} days' if auto
-                          else f'asks in its last {win} days, then waits up to {approval_minutes(cn)} min for Approve')
+                          else f'asks in its last {win} days, then waits up to {approval_minutes(cn, "renew")} min for Approve')
             cards += (
                 f'<div class="card" data-card="{esc(cn)}"><div class="card-head" data-live="head-{esc(cn)}"><div class="card-title"><b>{esc(cn)}</b>{pill}</div><div class="actions">'
+                + self.pause_menu(s, cn, pz) +
                 f'<span class="split"><form class="inline" method="post" action="/renew">{arg}<input type="hidden" name="expires" value="same">'
                 f'<button class="small" title="Allow it to renew now, for {fmt_lifetime(lifetime(m))} like its current certificate'
                 f'{"; its renewals need approval, so its request then waits for Approve" if not auto else ""}">Renew</button></form>'
@@ -3547,7 +4181,7 @@ class AdminHandler(BaseHandler):
                 f'<div class="cell"><div class="label">Renewal</div><div>{"Automatic" if auto else "After approval"}</div>'
                 f'<div class="sub">{renew_note}{"" if auto else ", in " + where_text(m, "renew")}</div></div>'
                 f'<div class="cell"><div class="label">Unlock</div><div>{"After approval" if gate else "Automatic"}</div>'
-                f'<div class="sub">{f"each request waits up to {approval_minutes(cn)} min for Approve in " + where_text(m, "unlock") if gate else "sent at boot without asking"}</div></div>'
+                f'<div class="sub">{f"each request waits up to {approval_minutes(cn, 'unlock')} min for Approve in " + where_text(m, "unlock") if gate else "sent at boot without asking"}</div></div>'
                 f'<div class="cell"><div class="label">Last fetched</div><div>{ago(last_seen(cn))}</div></div>'
                 f'<div class="cell"><div class="label">Added</div><div>{ago(m.get("created"))}</div></div></div>'
                 + "".join(f'<div class="problem">{x}</div>' for x in problems) + '</div>'
@@ -3561,70 +4195,106 @@ class AdminHandler(BaseHandler):
             pend = ('<div class="section">Waiting for pickup</div><div class="intro">Codes the plugin has not collected yet.</div>'
                     f'<table class="list"><thead><tr><th>Server</th><th>Code expires in</th><th></th></tr></thead><tbody>{pend}</tbody></table>')
         appr = ""
-        for r in sorted(approvals_waiting(), key=lambda r: r["created"]):
+        waiting = sorted(approvals_waiting(), key=lambda r: r["created"])
+        for r in waiting:
             arg = (f'{self.csrf_field(s)}<input type="hidden" name="name" value="{esc(r["name"])}">'
                    f'<input type="hidden" name="id" value="{esc(r["id"])}">')
+            rm, ip, renew = meta(r["name"]) or {}, esc(r.get("ip", "?")), r["kind"] == "renew"
             rep_ = r.get("replaced") or {}
-            web_ok = "web" in places(meta(r["name"]), r["kind"])
-            if r["kind"] == "renew":
-                appr += (f'<div class="card"><div class="card-head"><div class="card-title"><b>{esc(r["name"])}</b>'
-                         '<span class="pill warn">renewal waiting for approval</span></div><div class="actions">'
-                         + (f'<form class="inline" method="post" action="/approve">{arg}<button class="small">Approve</button></form>'
-                            f'<form class="inline" method="post" action="/deny">{arg}<button class="small">Deny</button></form>'
-                            if web_ok else f'<span class="mute">approve or deny it in {where_text(meta(r["name"]), r["kind"])}</span>') + '</div></div>'
-                         f'<div class="problem">Asks for a renewed certificate (same key and passphrase): request <b class="mono">'
-                         f'{req_label(r)}</b>, {stamp(r["created"])} ({ago(r["created"])}) from {esc(r.get("ip", "?"))}. Its '
-                         f'certificate expires in {human_days(max(0, int(days_left(meta(r["name"]) or {}))))}. '
-                         f'<span class="sub">Expires in {int((r["expires"] - time.time()) / 60) + 1} min. Approve lets it '
-                         f'collect a certificate for {fmt_lifetime(lifetime(meta(r["name"]) or {}))}.</span></div></div>')
-                continue
+            buttons = (f'<form class="inline" method="post" action="/approve">{arg}<button class="small">Approve</button></form>'
+                       f'<form class="inline" method="post" action="/deny">{arg}<button class="small">Deny</button></form>'
+                       if "web" in places(rm, r["kind"]) else f'<span class="mute">approve or deny it in {where_text(rm, r["kind"])}</span>')
+            if renew:
+                what = (f'Asks for a renewed certificate (same key and passphrase): request <b class="mono">{req_label(r)}</b>, '
+                        f'{stamp(r["created"])} ({ago(r["created"])}) from {ip}. Its certificate expires in '
+                        f'{human_days(max(0, int(days_left(rm))))}. ')
+                then = f'Approve lets it collect a certificate for {fmt_lifetime(lifetime(rm))}.'
+            else:
+                what = (f'Request <b class="mono">{req_label(r)}</b>, asked {stamp(r["created"])} ({ago(r["created"])}) from {ip}. '
+                        + ((f'<b>It replaced a request from {esc(rep_.get("ip", "?"))} ({ago(rep_.get("created"))}), which was '
+                            'declined: two places hold this certificate. Deny unless you know why.</b> ')
+                           if rep_ and rep_.get("ip") != r.get("ip") else
+                           ('It replaced an earlier request from the same address, which was revoked. ' if rep_ else '')))
+                then = f'Approve lets {ip} fetch it once, within {APPROVAL_GRANT // 60} minutes.'
             appr += (f'<div class="card"><div class="card-head"><div class="card-title"><b>{esc(r["name"])}</b>'
-                     '<span class="pill warn">waiting for approval</span></div><div class="actions">'
-                     + (f'<form class="inline" method="post" action="/approve">{arg}<button class="small">Approve</button></form>'
-                        f'<form class="inline" method="post" action="/deny">{arg}<button class="small">Deny</button></form>'
-                        if web_ok else f'<span class="mute">approve or deny it in {where_text(meta(r["name"]), r["kind"])}</span>') + '</div></div>'
-                     f'<div class="problem">Request <b class="mono">{req_label(r)}</b>, asked {stamp(r["created"])} '
-                     f'({ago(r["created"])}) from {esc(r.get("ip", "?"))}. '
-                     + ((f'<b>It replaced a request from {esc(rep_.get("ip", "?"))} ({ago(rep_.get("created"))}), which was '
-                         'declined: two places hold this certificate. Deny unless you know why.</b> ')
-                        if rep_ and rep_.get("ip") != r.get("ip") else
-                        ('It replaced an earlier request from the same address, which was revoked. ' if rep_ else '')) +
-                     f'<span class="sub">Expires in {int((r["expires"] - time.time()) / 60) + 1} min. Approve lets {esc(r.get("ip", "?"))} fetch it once, '
-                     'within 10 minutes.</span></div></div>')
+                     f'<span class="pill warn">{"renewal " if renew else ""}waiting for approval</span></div>'
+                     f'<div class="actions">{buttons}</div></div>'
+                     f'<div class="problem">{what}<span class="sub">Expires in {int((r["expires"] - time.time()) / 60) + 1} min. '
+                     f'{then}</span></div></div>')
         if appr:
             appr = ('<div class="section head first"><span class="grow">Waiting for approval</span></div>'
                     '<div class="intro">These servers need approval before they get their passphrase or a renewed certificate. '
                     'Approve only a start you expect: a stolen flash drive asks the same way.</div>' + appr)
-        state = ",".join(sorted(r["id"] for r in approvals_waiting()))
-        n_wait = len(approvals_waiting())
+        n_wait = len(waiting)
+        n_paused = sum(1 for cn in client_names() if pause_of(meta(cn)))
         tabs = ('<nav class="tabs" role="tablist" aria-label="Sections">'
                 '<a role="tab" id="tab-servers" href="#servers" aria-controls="panel-servers">Unraid servers'
-                + ' <span data-live="nwait">' + (f'<span class="pill warn">{n_wait} waiting</span>' if n_wait else "") + '</span></a>'
+                + ' <span data-live="nwait">' + (f'<span class="pill bad">{n_paused} paused</span> ' if n_paused else "")
+                + (f'<span class="pill warn">{n_wait} waiting</span>' if n_wait else "") + '</span></a>'
                 '<a role="tab" id="tab-settings" href="#settings" aria-controls="panel-settings">Global settings</a></nav>')
-        self.page("Key server", f'<div hidden data-approvals="{esc(state)}"></div>' + tabs
-                  + '<div id="panel-servers" role="tabpanel" aria-labelledby="tab-servers"><div data-live="appr">' + appr + '</div>' +
+        self.page("Key server", tabs
+                  + '<div id="panel-servers" role="tabpanel" aria-labelledby="tab-servers">'
+                  + '<div data-live="appr">' + appr + '</div>' +
                   f'<div class="section head{"" if appr else " first"}"><span class="grow">Unraid servers</span>'
                   '<a class="btn small" href="#add">Add server</a></div>'
-                  '<div class="intro">Each one fetches its passphrase with its own certificate; only its serial and the encrypted '
-                  f'passphrase are kept here. Certificates renew themselves in their last {RENEW_WINDOW} days (or third of their '
-                  'life), with the same key and passphrase.</div>'
+                  '<div class="intro">Each server fetches its passphrase with its own certificate; only the certificate\'s serial and '
+                  f'the encrypted passphrase are kept here. Certificates renew in their last {RENEW_WINDOW} days (or last third '
+                  'of their life), with the same key and passphrase.</div>'
                   + '<div data-live="banners">' + (msg("err", f"Certificate expired: {', '.join(expired)}",
                          "The key server refuses an expired certificate. Pair again: New passphrase here, then Re-pair in the "
                          "plugin.") if expired else "")
                   + (msg("warn", f"Renewal needs your approval: {', '.join(due)}",
-                         "In its last days, and its renewals need approval: it asks at its next daily check, and the request "
-                         "shows here (and in its chats, if any).") if due else "") + '</div>'
+                         "It is in its last days and its renewals need approval: it asks at its next daily check, and the request "
+                         "shows here and in its chats.") if due else "") + '</div>'
                   + (cards or '<div class="empty" data-none>No servers yet. Add one below with a pairing code from its plugin.</div>')
                   + f'<div data-live="pend">{pend}</div>'
                   + f'<div id="addbox"{"" if (err or not cards) else " hidden"}{" data-open=1" if (err or not cards) else ""}>'
-                  + self.add_form(s, err, name, code=code) + '</div></div>' + self.settings_block(s, pw_msg, ca_err, settings_open, appr_err, disc_msg, hist_err), s)
+                  + self.add_form(s, err, name, code=code) + '</div></div>' + self.settings_block(s, pw_msg, ca_err, settings_open, appr_err, disc_msg, hist_err, vault_msg), s)
+
+    def pause_menu(self, s, name, p):
+        """On a card: Pause for a while, until resumed, or a custom time; while paused, Resume (and change the time)."""
+        arg = f'{self.csrf_field(s)}<input type="hidden" name="name" value="{esc(name)}">'
+        items = (f'<form method="post" action="/pause">{arg}<div class="menu-head">{"Pause instead for" if p else "Refuse its requests for"}</div>'
+                 + "".join(f'<button role="menuitem" name="minutes" value="{n}">{t}</button>' for n, t in PAUSE_CHOICES)
+                 + f'</form><a role="menuitem" href="/pause?name={quote(name)}">Custom&hellip;</a><hr>'
+                 f'<form method="post" action="/pause" data-title="Pause {esc(name)} until resumed?" data-verb="Pause" data-confirm="'
+                 f'{esc(name)} gets no passphrase, check or renewal until you press Resume here (or keyserver resume {esc(name)}). '
+                 f'If it starts meanwhile, its array stays locked until you resume it and use Fetch and unlock now on it.">{arg}'
+                 '<input type="hidden" name="minutes" value="0"><button role="menuitem">Until resumed&hellip;</button></form>')
+        if p:
+            return (f'<span class="split"><form class="inline" method="post" action="/pause">{arg}<input type="hidden" name="minutes" value="resume">'
+                    f'<button class="small" title="Answer {esc(name)} again now">Resume</button></form>'
+                    '<details class="menu"><summary class="btn small caret" title="Change how long" aria-label="Change how long">&#9662;</summary>'
+                    f'<div class="menu-list" role="menu">{items}</div></details></span>')
+        return (f'<details class="menu"><summary class="btn small" title="Refuse {esc(name)}\'s requests for a while" aria-haspopup="menu">'
+                f'Pause &#9662;</summary><div class="menu-list" role="menu">{items}</div></details>')
+
+    def pause_page(self, s, name, err="", amount="", unit="m"):
+        p = pause_of(meta(name))
+        self.page(f"Pause {name}",
+                  f'<form method="post" action="/pause">{self.csrf_field(s)}<input type="hidden" name="name" value="{esc(name)}">'
+                  '<input type="hidden" name="minutes" value="custom">'
+                  f'<div class="section">Pause {esc(name)} for a custom time</div>'
+                  f'<div class="intro">While paused, {esc(name)}\'s requests (passphrase, check, renewal) are refused as paused, and '
+                  'its plugin stops asking until its next start. It resumes on its own when the time is up. Other servers are '
+                  'not affected.</div>'
+                  + (msg("err", "Not paused", err) if err else "")
+                  + (row("Now:", f'paused {esc(pause_text(p))}') if p else "")
+                  + row('<label for="pa">Pause for:</label>',
+                        f'<span class="row"><input type="number" id="pa" name="amount" min="1" max="{PAUSE_MAX}" step="1" required '
+                        f'value="{esc(amount)}"> <select id="pu" name="unit" aria-label="Unit">'
+                        + "".join(f'<option value="{v}"{" selected" if v == unit else ""}>{t}</option>'
+                                  for v, t in (("m", "minutes"), ("h", "hours"), ("d", "days")))
+                        + '</select></span>', f"up to {PAUSE_MAX // 1440} days; for longer, use Until resumed")
+                  + row("&nbsp;", '<div class="buttons"><button>Pause</button><a class="btn" href="/">Cancel</a></div>')
+                  + '</form>', s)
 
     def add_form(self, s, err="", name="", replace="", code=""):
         """The Add an Unraid server form (on the Servers page), or New passphrase for an existing server (its own page)."""
         e = msg("err", "Not saved", err) if err else ""
         if replace:
             head = (f'<div class="section">New passphrase for {esc(replace)}</div>'
-                    '<div class="intro">For a changed array passphrase. Only to renew the certificate, use Renew instead: no re-pairing.</div>'
+                    '<div class="intro">For a changed array passphrase. To renew only the certificate, use Renew instead: no re-pairing.</div>'
                     + msg("warn", "Re-pair required",
                           f"The passphrase is encrypted to {replace}'s certificate, so this makes a new certificate and its current "
                           f"one stops working at once: {replace} can't fetch any passphrase until it has paired again. On {replace}: "
@@ -3633,7 +4303,7 @@ class AdminHandler(BaseHandler):
                     f'<input type="hidden" name="name" value="{esc(replace)}"><input type="hidden" name="replace" value="1">')
         else:
             head = ('<div class="section" id="add">Add an Unraid server</div>'
-                    '<div class="intro">The passphrase is encrypted to a new certificate for this server straight away, and is not kept in plain text.</div>'
+                    '<div class="intro">The passphrase is encrypted to this server\'s new certificate at once, and never kept in plain text.</div>'
                     + e + row('<label for="n">Name:</label>', f'<input type="text" id="n" name="name" value="{esc(name)}" placeholder="tower" '
                           'autocomplete="off">', "letters, digits, . _ and -"))
         return (f'<form method="post" action="/add">{self.csrf_field(s)}{head}'
@@ -3642,25 +4312,25 @@ class AdminHandler(BaseHandler):
                 + row('<label for="c">Pairing code from the plugin:</label>',
                       f'<input type="text" id="c" name="code" value="{esc(code)}" placeholder="ABCD-EFGH-JKLM-NPQR" required '
                       'pattern="[A-Za-z0-9 \\-]{16,24}" autocomplete="off" class="mono">',
-                      'on the Unraid server: Settings, Remote Keyfile, Generate pairing code (or Re-pair if it is already paired)')
+                      'on the Unraid server: Settings, Remote Keyfile, Generate pairing code (Re-pair first if it is already paired)')
                 + ("" if replace else row('<label for="u">Unlock:</label>',
                       '<select id="u" name="approval"><option value="0">Automatically at boot</option>'
                       '<option value="1">Only after approval here</option></select>',
-                      "after approval: each request for the passphrase waits until you approve it on this page"))
+                      "only after approval: each passphrase request waits for Approve on this page"))
                 + row('<label for="x">Certificate expires after:</label>',
                       '<span class="row"><select id="x" name="expires">'
                       + "".join(f'<option value="{v}">{t}</option>' for v, t in EXPIRY_CHOICES)
                       + '<option value="custom">Custom (days)</option></select>'
                       '<span id="xc" style="display:none"><input type="number" id="xd" name="days" min="1" max="7305" step="1" '
                       'placeholder="days"> <span id="xh" class="mute"></span></span></span>',
-                      'then this server can no longer fetch its passphrase until you give it a new one here')
+                      f'how long each certificate lasts; it renews in its last {RENEW_WINDOW} days (or last third) for the same length')
                 + row("&nbsp;", '<div class="buttons"><button>Save</button>' + ('<a class="btn" href="/">Cancel</a>' if replace else '<a class="btn" id="addcancel" href="/#servers">Cancel</a>') + '</div>')
                 + '</form>')
 
     def add_page(self, s, err="", name="", replace="", code=""):
         if not replace:
             return self.servers_page(s, err, name, code)
-        self.page("New passphrase", self.add_form(s, err, name, replace, code), s, on="/")
+        self.page("New passphrase", self.add_form(s, err, name, replace, code), s)
 
     def renew_page(self, s, name, err=""):
         m = meta(name) or {}
@@ -3686,7 +4356,7 @@ class AdminHandler(BaseHandler):
                             for d in sorted(set(ALLOW_CHOICES) | {renew_allow_days()})) + '</select>',
                         "how long its plugin has to collect it (it checks daily); then the allowance lapses")
                   + row("&nbsp;", '<div class="buttons"><button>Allow renewal</button><a class="btn" href="/">Cancel</a></div>')
-                  + '</form>', s, on="/")
+                  + '</form>', s)
 
     def history_body(self, s, name, q="", popup=False):
         ev = history(name)
@@ -3734,12 +4404,12 @@ class AdminHandler(BaseHandler):
                   '<div class="buttons"><button type="button" data-copy="bundle">Copy</button></div></details>'
                   + row("&nbsp;", '<div class="buttons"><a class="btn" href="/">Done</a></div>'), s)
 
-    def settings_block(self, s, pw_msg="", ca_err="", open_=False, appr_err="", disc_msg=None, hist_err=""):
+    def settings_block(self, s, pw_msg="", ca_err="", open_=False, appr_err="", disc_msg=None, hist_err="", vault_msg=""):
         """Global settings, its own tab: the admin password, approval waits, the chat bots, history and the certificate authority."""
         return (f'<div id="panel-settings" class="setbody" role="tabpanel" aria-labelledby="tab-settings" hidden{" data-open=1" if open_ else ""}>'
                 f'<form method="post" action="/password" id="password">{self.csrf_field(s)}'
                 '<div class="section">Admin password</div><div class="intro">Changing it logs out every other session. '
-                'Forgotten: <span class="mono">keyserver reset-admin-password</span></div>'
+                'If forgotten, run <span class="mono">keyserver reset-admin-password</span>.</div>'
                 f'{pw_msg}'
                 + row('<label for="o">Current password:</label>', '<input type="password" id="o" name="old" autocomplete="current-password">')
                 + row('<label for="a">New password:</label>', '<input type="password" id="a" name="new1" autocomplete="new-password">',
@@ -3747,24 +4417,55 @@ class AdminHandler(BaseHandler):
                 + row('<label for="b">New password again:</label>', '<input type="password" id="b" name="new2" autocomplete="new-password">')
                 + row("&nbsp;", '<div class="buttons"><button>Change</button></div>')
                 + '</form>'
-                + '</form>' + self.waits_section(s, appr_err) + "".join(self.chat_section(s, k, disc_msg) for k in SERVICES)
+                + self.vault_section(s, vault_msg) + self.waits_section(s, appr_err) + "".join(self.chat_section(s, k, disc_msg) for k in SERVICES)
                 + self.history_section(s, hist_err) + self.ca_section(s, ca_err) + '</div>')
+
+    def vault_section(self, s, vmsg=""):
+        """Global settings: the optional key server passphrase (set, change, lock, remove)."""
+        c = self.csrf_field(s)
+        head = ('<div class="section" id="vault">Key server passphrase</div><div class="intro">Optional. Seals every stored '
+                'passphrase again with one only you know, kept nowhere on the key server, so a copy of its data opens nothing. '
+                'After every restart the key server is locked, and Unraid servers get nothing until you unlock it on this '
+                'page. If you forget it, every server needs New passphrase and re-pairing.</div>' + (vmsg or ""))
+        pw = lambda i, n, label, ac="new-password", help_="": row(f'<label for="{i}">{label}</label>',
+                                                                 f'<input type="password" id="{i}" name="{n}" autocomplete="{ac}">', help_)
+        if not vault_on():
+            return (head + f'<form method="post" action="/vault-set">{c}'
+                    + row("Now:", "off: a restart needs nothing from you")
+                    + pw("v1", "new1", "Key server passphrase:", help_="12 or more characters")
+                    + pw("v2", "new2", "Passphrase again:")
+                    + row("&nbsp;", '<div class="buttons"><button>Turn on</button></div>') + '</form>')
+        state = "on, locked: unlock it at the top of the page" if vault_locked() else "on, unlocked"
+        return (head + row("Now:", state)
+                + ("" if vault_locked() else
+                   f'<form method="post" action="/vault-lock" data-title="Lock the key server?" data-verb="Lock" data-confirm="'
+                   'No Unraid server gets its passphrase until someone unlocks it with the key server passphrase.">'
+                   f'{c}' + row("&nbsp;", '<div class="buttons"><button>Lock now</button></div>') + '</form>')
+                + f'<form method="post" action="/vault-change">{c}<div class="subsec">Change it</div>'
+                + pw("vo", "old", "Current passphrase:", "current-password")
+                + pw("vn1", "new1", "New passphrase:", help_="12 or more characters")
+                + pw("vn2", "new2", "New passphrase again:")
+                + row("&nbsp;", '<div class="buttons"><button>Change</button></div>') + '</form>'
+                + f'<form method="post" action="/vault-remove" data-title="Remove the key server passphrase?" data-verb="Remove" '
+                'data-confirm="The stored passphrases are no longer sealed with it, and a restart no longer locks the key server.">'
+                f'{c}<div class="subsec">Turn it off</div>'
+                + pw("vr", "pw", "Current passphrase:", "current-password")
+                + row("&nbsp;", '<div class="buttons"><button>Turn off</button></div>') + '</form>')
 
     def history_section(self, s, err=""):
         days, kb = history_keep()
-        return (f'<form method="post" action="/history-keep">{self.csrf_field(s)}'
-                '<div class="section">Server history</div><div class="intro">Each Unraid server\'s own record of requests, '
-                'approvals (who asked, who decided), settings changes and pairing: History in its menu. Nothing secret is '
-                'recorded. Older entries are purged daily, and the oldest go once a server\'s history is over its size.</div>'
+        return (setform("/history-keep", self.csrf_field(s), {"days": str(HIST_DAYS_DEFAULT), "kb": str(HIST_KB_DEFAULT)})
+                + '<div class="section">Server history</div><div class="intro">Each Unraid server\'s requests, approvals (who asked, '
+                'who decided), settings changes and pairing, under History in its menu. Nothing secret is recorded. Entries '
+                'past the age limit are purged daily, and the oldest go once a history is over the size limit.</div>'
                 + (msg("err", "Not saved", err) if err else "")
                 + row('<label for="hd">Keep for:</label>',
                       f'<span class="row"><input type="number" id="hd" name="days" min="0" max="{HIST_DAYS_MAX}" value="{days}"> days</span>',
-                      f"0: no age limit (only the size below). Up to {HIST_DAYS_MAX}")
+                      f"0 to {HIST_DAYS_MAX}; 0 means no age limit, only the size below")
                 + row('<label for="hk">At most:</label>',
-                      f'<span class="row"><input type="number" id="hk" name="kb" min="{HIST_KB_MIN}" max="{HIST_KB_MAX}" value="{kb}"> KB per server '
-                      '<button class="small">Save</button></span>',
-                      f"{HIST_KB_MIN} to {HIST_KB_MAX} KB (1024 KB holds several thousand events). Saving purges at once")
-                + '</form>')
+                      f'<span class="row"><input type="number" id="hk" name="kb" min="{HIST_KB_MIN}" max="{HIST_KB_MAX}" value="{kb}"> KB per server</span>',
+                      f"{HIST_KB_MIN} to {HIST_KB_MAX} (1024 KB holds several thousand events). Saving purges at once")
+                + setbar() + '</form>')
 
     GLOBAL_HOWTO = {
         "discord": [
@@ -3785,8 +4486,10 @@ class AdminHandler(BaseHandler):
             '<b>connections:write</b>, Generate, and copy it (xapp-...) into <i>App-level token</i> below.',
             '<b>Interactivity &amp; Shortcuts</b>: turn it on (with Socket Mode no URL is needed).',
             '<b>OAuth &amp; Permissions</b>, Bot Token Scopes: add <b>chat:write</b>; for the list of people to pick approvers from, also '
-            '<b>users:read</b>, <b>channels:read</b> and <b>groups:read</b>. Then <b>Install to Workspace</b> and copy the '
+            '<b>users:read</b>, <b>channels:read</b> and <b>groups:read</b>; for direct messages, <b>im:write</b>. Then '
+            '<b>Install to Workspace</b> (after adding a scope later: <b>Reinstall</b>) and copy the '
             '<b>Bot User OAuth Token</b> (xoxb-...) into <i>Bot token</i> below. Save: it should say the bot\'s name.',
+            'For direct messages: <b>App Home</b>, Show Tabs, turn on <b>Messages Tab</b>, so the app\'s messages show up for each person.',
             'Invite the app to each channel it posts in: <span class="mono">/invite @your-app</span>.',
             'Network: this key server needs HTTPS (443) to <b>slack.com</b> and <b>wss-primary.slack.com</b> (Socket Mode), and DNS. Nothing comes in.'],
         "telegram": [
@@ -3801,10 +4504,10 @@ class AdminHandler(BaseHandler):
         have = svc.configured()
         fields = ([("slack_token", "Bot token", "xoxb-..."), ("slack_app_token", "App-level token", "xapp-...")] if key == "slack"
                   else [(f"{key}_token", "Bot token", "paste the bot token")])
-        intro = {"discord": "posts approval requests in Discord channels, with Approve and Deny buttons.",
-                 "slack": "posts approval requests in Slack channels, with Approve and Deny buttons (Socket Mode: nothing comes in).",
-                 "telegram": "posts approval requests in Telegram chats, with Approve and Deny buttons."}[key]
-        return (f'<form method="post" action="/chat-token">{self.csrf_field(s)}<input type="hidden" name="svc" value="{key}">'
+        intro = {"discord": "posts approval requests in Discord channels or direct messages, with Approve and Deny buttons.",
+                 "slack": "posts approval requests in Slack channels or direct messages, with Approve and Deny buttons.",
+                 "telegram": "posts approval requests in Telegram groups or private chats, with Approve and Deny buttons."}[key]
+        return (setform("/chat-token", self.csrf_field(s)) + f'<input type="hidden" name="svc" value="{key}">'
                 f'<div class="section">{svc.label}</div><div class="intro">One bot for every Unraid server: it {intro} '
                 f'Each server picks its channel and who can approve, under its Server settings. Status: {svc.status()}</div>'
                 '<details class="howto"><summary>How to set it up</summary><ol>'
@@ -3814,20 +4517,25 @@ class AdminHandler(BaseHandler):
                 + (msg(note[1], svc.label if note[1] == "ok" else "Not saved", note[2]) if note and note[0] == key else "")
                 + "".join(row(f'<label for="{k}">{label}:</label>',
                               f'<span class="row">{"Saved " if have else ""}<input type="password" id="{k}" name="{k}" autocomplete="off" '
-                              f'placeholder="{"paste to replace" if have else ph}">'
-                              + (' <button class="small">Save</button>' if i == len(fields) - 1 else "") + '</span>',
+                              f'placeholder="{"paste to replace" if have else ph}"></span>',
                               "kept only on this key server (its data folder), never shown again" if i == len(fields) - 1 else "")
                           for i, (k, label, ph) in enumerate(fields))
-                + '</form>'
+                + setbar(reset=False) + '</form>'
                 + (f'<form method="post" action="/chat-token" data-title="Remove the {svc.label} bot?" data-verb="Remove" '
                    f'data-confirm="Approval requests are no longer posted in {svc.label}. To use it again, set it up again.">'
                    f'{self.csrf_field(s)}<input type="hidden" name="svc" value="{key}"><input type="hidden" name="remove" value="1">'
                    + row("&nbsp;", f'<button class="small">Remove the {svc.label} bot</button>') + '</form>' if have else ""))
 
     def waits_section(self, s, err=""):
-        return (f'<form method="post" action="/approval-wait">{self.csrf_field(s)}'
-                '<div class="section">Approval</div><div class="intro">How long a request waits for Approve, for servers that '
-                'don\'t set their own (Server settings), and how often a waiting plugin asks again.</div>'
+        pr = poll_seconds("renew")
+        pr_u, pr_size = next((u, z) for u, z in POLL_UNITS if pr % z == 0)
+        pr_n = pr // pr_size
+        return (setform("/approval-wait", self.csrf_field(s), {
+                    "minutes": str(WAIT_DEFAULT["unlock"]), "renew_minutes": str(WAIT_DEFAULT["renew"]),
+                    "poll_unlock": str(POLL_DEFAULT["unlock"]), "poll_renew": str(POLL_DEFAULT["renew"]), "poll_renew_unit": "seconds",
+                    "renew_allow": str(ALLOW_DEFAULT)})
+                + '<div class="section">Approval</div><div class="intro">How long a request waits for Approve (unless a server sets '
+                'its own under Server settings), and how often a waiting plugin asks again.</div>'
                 + (msg("err", "Not saved", err) if err else "")
                 + row('<label for="wu">Passphrase requests wait:</label>',
                       f'<span class="row"><input type="number" id="wu" name="minutes" min="{APPROVAL_MIN}" max="{APPROVAL_MAX}" '
@@ -3837,22 +4545,24 @@ class AdminHandler(BaseHandler):
                       f'value="{approval_minutes(None, "renew")}"> minutes</span>',
                       f"{APPROVAL_MIN} to {APPROVAL_MAX}; a renewal has days left, so it can wait longer")
                 + row('<label for="pu">Passphrase requests: ask again every:</label>',
-                      f'<span class="row"><input type="number" id="pu" name="poll_unlock" min="{POLL_MIN}" max="{POLL_MAX}" '
-                      f'value="{poll_seconds("unlock")}"> seconds</span>')
+                      f'<span class="row"><input type="number" id="pu" name="poll_unlock" min="{POLL_MIN}" max="{POLL_MAX["unlock"]}" '
+                      f'value="{poll_seconds("unlock")}"> seconds</span>', poll_limit("unlock"))
                 + row('<label for="pr">Renewal requests: ask again every:</label>',
-                      f'<span class="row"><input type="number" id="pr" name="poll_renew" min="{POLL_MIN}" max="{POLL_MAX}" '
-                      f'value="{poll_seconds("renew")}"> seconds</span>',
-                      f"{POLL_MIN} to {POLL_MAX}; each plugin is told in every reply while it waits. Less often means a little longer "
-                      "between Approve and the plugin noticing")
+                      f'<span class="row"><input type="number" id="pr" name="poll_renew" min="1" max="{POLL_MAX["renew"]}" '
+                      f'value="{pr_n}"> <select name="poll_renew_unit" aria-label="Unit">'
+                      + "".join(f'<option value="{u}"{" selected" if u == pr_u else ""}>{u}</option>' for u, _ in reversed(POLL_UNITS))
+                      + '</select></span>',
+                      f"{poll_limit('renew')}. An approved renewal stays ready to collect, so a longer gap only delays it")
                 + row('<label for="ra">A renewal can be collected within:</label>',
                       f'<span class="row"><input type="number" id="ra" name="renew_allow" min="{ALLOW_MIN}" max="{ALLOW_MAX}" '
-                      f'value="{renew_allow_days()}"> days <button class="small">Save</button></span>',
-                      f"once Renew allows it or its request is approved ({ALLOW_MIN} to {ALLOW_MAX}); Renew can choose another per renewal")
-                + '</form>')
+                      f'value="{renew_allow_days()}"> days</span>',
+                      f"{ALLOW_MIN} to {ALLOW_MAX}, from Renew or approval; Renew can set its own")
+                + setbar() + '</form>')
 
-    def settings_page(self, s, pw_msg="", ca_err="", appr_err="", disc_msg=None, hist_err=""):
+    def settings_page(self, s, pw_msg="", ca_err="", appr_err="", disc_msg=None, hist_err="", vault_msg=""):
         """A Settings form's result: the page again, with Settings open."""
-        self.servers_page(s, pw_msg=pw_msg, ca_err=ca_err, settings_open=True, appr_err=appr_err, disc_msg=disc_msg, hist_err=hist_err)
+        self.servers_page(s, pw_msg=pw_msg, ca_err=ca_err, settings_open=True, appr_err=appr_err, disc_msg=disc_msg, hist_err=hist_err,
+                          vault_msg=vault_msg)
 
     def ca_section(self, s, err=""):
         """CA status and the manual rollover controls (normally all automatic)."""
@@ -3862,8 +4572,7 @@ class AdminHandler(BaseHandler):
             act = (f'<form class="inline" method="post" action="/ca-rollover" data-title="Start a CA rollover?" data-verb="Start" '
                    'data-confirm="A new CA is made, and each Unraid server collects it at its next daily check. Nobody re-pairs.">'
                    f'{self.csrf_field(s)}<button>Start rollover now</button></form>')
-            help_ = (f"normally starts on its own {fmt_days(roll_start())} before the CA expires; starting early is safe: "
-                     "the new CA lasts the lifetime below")
+            help_ = "starting early is safe: the new CA lasts the lifetime below"
         elif miss:
             act = (f'<form class="inline" method="post" action="/ca-switch" data-title="Switch to the new CA?" data-verb="Switch" '
                    f'data-confirm="{esc(", ".join(miss))} {"has" if len(miss) == 1 else "have"} not collected it yet and will have to pair again.">'
@@ -3878,25 +4587,20 @@ class AdminHandler(BaseHandler):
                 'before it expires: servers collect the new one at their daily check, and nobody re-pairs.</div>'
                 + row("Status:", esc(ca_status()))
                 + row("&nbsp;", f'<div class="buttons">{act}</div>', help_)
-                + f'<form method="post" action="/ca-lifetime">{self.csrf_field(s)}'
+                + setform("/ca-lifetime", self.csrf_field(s), {"years": str(CA_YEARS_DEFAULT)})
                 + (msg("err", "Not saved", err) if err else "")
                 + row('<label for="cay">Lifetime of new CAs:</label>',
                       f'<span class="row"><input type="number" id="cay" name="years" min="{CA_YEARS_MIN}" max="{CA_YEARS_MAX}" value="{ca_years()}">'
-                      ' years <button class="small">Save</button></span>',
-                      f"{CA_YEARS_MIN} to {CA_YEARS_MAX} years; used by the next CA, the current one keeps its date (to change it now, "
-                      "save and then Start rollover now)")
-                + '</form>')
+                      ' years</span>',
+                      f"{CA_YEARS_MIN} to {CA_YEARS_MAX}. Applies to the next CA; the current one keeps its date (to switch now, save, "
+                      "then Start rollover now)")
+                + setbar() + '</form>')
 
     # routing
     def do_GET(self):
         path, _, qs = self.path.partition("?")
         if path == "/events":   # the live page: which servers changed (Server-Sent Events)
             return self.events()
-        if path == "/approvals-state":   # polled by the page: the waiting requests, to reload when they change
-            if not self.session(touch=False):
-                return self.send(401, "{}\n", "application/json")
-            ids = ",".join(sorted(r["id"] for r in approvals_waiting()))
-            return self.send(200, json.dumps({"waiting": ids}) + "\n", "application/json", [("Cache-Control", "no-store")])
         s = self.session()
         if path == "/login":
             return self.redirect("/") if s else self.login_page()
@@ -3911,6 +4615,9 @@ class AdminHandler(BaseHandler):
         if path == "/renew":
             n = q.get("name", "")
             return self.renew_page(s, n) if n in client_names() else self.redirect("/")
+        if path == "/pause":
+            n = q.get("name", "")
+            return self.pause_page(s, n) if n in client_names() else self.redirect("/")
         if path in ("/history", "/history.txt"):
             n = q.get("name", "")
             if n not in client_names():
@@ -3927,7 +4634,8 @@ class AdminHandler(BaseHandler):
                     raise Fail("no member list for that service")
                 if not svc.configured():
                     raise Fail(f"{svc.label}: no bot set up yet (Global settings)")
-                people, note = chat_members(svc, svc.check_target(q.get("channel", "")))
+                ch = q.get("channel", "").strip()
+                people, note = chat_members(svc, svc.check_target(ch) if ch else "")
                 body = {"members": sorted(({"id": k, "name": v} for k, v in people.items()), key=lambda x: x["name"].lower()), "note": note}
             except Fail as e:
                 body = {"error": str(e)}
@@ -3939,11 +4647,7 @@ class AdminHandler(BaseHandler):
     def do_POST(self):
         ip = self.client_address[0]
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= n <= 65536:
-                raise Fail("request too large")
-            self.multi = parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
-            f = {k: v[0] for k, v in self.multi.items()}   # self.multi: repeated fields (rows), in order
+            f = self.form()   # self.multi: repeated fields (rows), in order
         except (Fail, ValueError) as e:
             return self.send(413, str(e))
         if self.path == "/login":
@@ -3975,13 +4679,7 @@ class AdminHandler(BaseHandler):
             try:
                 if replace and name not in client_names():
                     raise Fail(f"no server named {name}")
-                exp = f.get("expires", DEFAULT_EXPIRY)
-                if exp == "custom":
-                    if not re.fullmatch(r"\d{1,4}", f.get("days", "").strip()):
-                        raise Fail("enter the number of days the certificate is valid (1 to 7305)")
-                    exp = f.get("days").strip() + "d"
-                elif exp not in dict(EXPIRY_CHOICES):
-                    raise Fail("choose when the certificate expires")
+                exp = form_expiry(f, DEFAULT_EXPIRY)
                 code = f.get("code", "").strip()
                 if not code:
                     raise Fail("enter the pairing code shown by the plugin (Generate pairing code on the Unraid server)")
@@ -3997,15 +4695,7 @@ class AdminHandler(BaseHandler):
             if n not in client_names():
                 return self.redirect("/")
             try:
-                exp = f.get("expires", "same")
-                if exp == "same":
-                    exp = None
-                elif exp == "custom":
-                    if not re.fullmatch(r"\d{1,4}", f.get("days", "").strip()):
-                        raise Fail("enter the number of days the certificate is valid (1 to 7305)")
-                    exp = f.get("days").strip() + "d"
-                elif exp not in dict(EXPIRY_CHOICES):
-                    raise Fail("choose when the certificate expires")
+                exp = form_expiry(f, "same")
                 request_renewal(n, exp, f"Renew on the web page, from {ip}", allow=f.get("allow") or None)
             except Fail as e:
                 return self.renew_page(s, n, str(e))
@@ -4014,19 +4704,22 @@ class AdminHandler(BaseHandler):
         if self.path in ("/server-settings", "/chat-test", "/chat-clear"):
             n = f.get("name", "")
 
-            def people(p):   # one row per user: an ID and a comment
+            def people(p, dm=False):   # one row per user: an ID and a comment (direct messages: always a list)
                 users, notes = [], {}
-                if f.get(f"{p}who") != "users":
+                if not dm and f.get(f"{p}who") != "users":
                     return users, notes
                 for uid, note in zip(self.multi.get(f"{p}uid", []), self.multi.get(f"{p}note", []) + [""] * 999):
-                    uid, note = uid.strip(), " ".join(note.split())
+                    uid, note = uid.strip().strip("<@!>"), " ".join(note.split())
                     if not uid and note:
                         raise Fail(f"Only these users: \"{note[:30]}\" has no user ID")
+                    if uid in users:
+                        raise Fail(f"{'Direct messages' if dm else 'Only these users'}: {uid} is listed twice: remove one")
                     if uid:
                         users.append(uid)
                         notes[uid] = note[:NOTE_MAX]
                 if not users:
-                    raise Fail("Only these users: tick or enter at least one, or choose Anyone in the channel")
+                    raise Fail("Direct messages go to the approvers: tick or enter at least one" if dm
+                               else "Only these users: tick or enter at least one, or choose Anyone in the channel")
                 return users, notes
 
             def reply(kind, text):
@@ -4042,38 +4735,42 @@ class AdminHandler(BaseHandler):
                     svc = SERVICES.get(f.get("svc", ""))
                     if not svc:
                         raise Fail("no such chat service")
-                    users, _ = people(f"{svc.key}_")
-                    chat_test(n, svc, svc.check_target(f.get(f"{svc.key}_chan", "")) if f.get(f"{svc.key}_chan", "").strip() else "",
-                              [svc.check_user(u) for u in users])
-                    return reply("ok", "A test message was posted.")
+                    dm = f.get(f"{svc.key}_to") == "dm"
+                    users, _ = people(f"{svc.key}_", dm)
+                    target = DM if dm else svc.check_target(f.get(f"{svc.key}_chan", "")) if f.get(f"{svc.key}_chan", "").strip() else ""
+                    ok, said = chat_test(n, svc, target, [svc.check_user(u) for u in users])
+                    return reply("ok" if ok else "err", said)
                 if self.path == "/chat-clear":
-                    chat_clean_now(n)
-                    return reply("ok", "The bots' messages are being deleted in the background (an open request's message stays); the log says how many.")
+                    svc = SERVICES.get(f.get("svc", ""))
+                    chat_clean_now(n, svc=svc.key if svc else None)
+                    return reply("ok", f"The {svc.label + ' ' if svc else ''}bot's messages are being deleted in the background "
+                                       "(an open request's message stays); the log says how many.")
+                sec = f.get("section", "")
+                if sec:   # one section of the fold (its own Save): only its fields are sent, and only it is saved
+                    return reply(*self.save_section(n, sec, f, people))
                 gate, auto = f.get("approval") == "1", f.get("auto") != "0"
                 where = {k: self.multi.get(f"p_{k}", []) for k in KINDS}
                 asks = {k for k, on in (("unlock", gate), ("renew", not auto)) if on}
                 for k in KINDS:
                     if k in asks and not where[k]:
-                        raise Fail(f"{'Unlock' if k == 'unlock' else 'Renewal'}, approve in: tick at least one place")
+                        raise Fail(f"{KIND_TITLE[k]}, approve in: tick at least one place")
                     if f.get(f"wait_{k}", "").strip():
                         check_approval_minutes(f[f"wait_{k}"])
                 used = {w for k in asks for w in where[k]}
                 for key, svc in SERVICES.items():   # a chat's fields count while a kind that asks ticks it; otherwise kept as they were
                     if key not in used:
                         continue
-                    if not f.get(f"{key}_chan", "").strip():
+                    dm = f.get(f"{key}_to") == "dm"
+                    if not dm and not f.get(f"{key}_chan", "").strip():
                         raise Fail(f"{svc.label}: enter the channel (or untick {svc.label} under Approve in)")
                     renew = None
                     if f.get(f"{key}_rsame") == "other":
-                        if not f.get(f"{key}_rchan", "").strip():
-                            raise Fail(f"{svc.label}: enter the renewals' channel (or choose In the same channel)")
-                        renew = (f[f"{key}_rchan"],) + people(f"{key}_r_")
-                    set_server_chat(n, key, f[f"{key}_chan"], *people(f"{key}_"), renew=renew)
-                if used:
-                    keep = f.get("dkeepmin", "") if f.get("dkeep") == "custom" else f.get("dkeep", "0")
-                    if f.get("dkeep") == "custom" and not str(keep).strip().lstrip("0"):
-                        raise Fail(f"Delete the bots' messages after, Custom: 1 to {KEEP_MAX} minutes")
-                    set_keep_minutes(n, keep)
+                        if not dm and not f.get(f"{key}_rchan", "").strip():
+                            raise Fail(f"{svc.label}: enter the renewals' channel (or choose Like the passphrase requests)")
+                        renew = (DM if dm else f[f"{key}_rchan"],) + people(f"{key}_r_", dm)
+                    set_server_chat(n, key, DM if dm else f[f"{key}_chan"], *people(f"{key}_", dm), renew=renew)
+                    if f"{key}_keep" in f:
+                        set_keep_minutes(n, keep_field(f, key), key)
                 set_server_settings(n, gate, auto, {k: f.get(f"wait_{k}", "") for k in asks},
                                     {k: where[k] for k in asks})
             except Fail as e:
@@ -4095,9 +4792,15 @@ class AdminHandler(BaseHandler):
             try:
                 if f.get("renew_minutes", "").strip():
                     check_approval_minutes(f["renew_minutes"])
+                sizes, units = dict(POLL_UNITS), {}
+                for k in KINDS:
+                    u = f.get(f"poll_{k}_unit", "seconds")
+                    if u not in sizes:
+                        raise Fail("Ask again every: seconds, minutes or hours")
+                    units[k] = sizes[u]
                 for k in KINDS:
                     if f.get(f"poll_{k}", "").strip():
-                        check_poll_seconds(f[f"poll_{k}"])
+                        check_poll_seconds(f[f"poll_{k}"], k, units[k])
                 if f.get("renew_allow", "").strip():
                     check_allow_days(f["renew_allow"])
                 set_approval_minutes(f.get("minutes", ""))
@@ -4105,7 +4808,7 @@ class AdminHandler(BaseHandler):
                     set_approval_minutes(f["renew_minutes"], "renew")
                 for k in KINDS:
                     if f.get(f"poll_{k}", "").strip():
-                        set_poll_seconds(f[f"poll_{k}"], k)
+                        set_poll_seconds(f[f"poll_{k}"], k, units[k])
                 if f.get("renew_allow", "").strip():
                     set_renew_allow_days(f["renew_allow"])
             except Fail as e:
@@ -4154,6 +4857,62 @@ class AdminHandler(BaseHandler):
             except Fail as e:
                 return self.settings_page(s, hist_err=str(e))
             return self.redirect("/#settings")
+        if self.path == "/vault-unlock":
+            if not VAULT_FAILS.check(ip, add=False):
+                self.lock_err = "Too many wrong passphrases: try again in 15 minutes."
+                log(f"REFUSED key server unlock from {ip}: too many wrong passphrases")
+                return self.servers_page(s)
+            try:
+                bad = vault_unlock(f.get("pw", ""), f"web UI, from {ip}")
+            except Fail as e:
+                VAULT_FAILS.add(ip)
+                log(f"REFUSED key server unlock from {ip}: {e}")
+                self.lock_err = str(e).capitalize() + "."
+                return self.servers_page(s)
+            if bad:
+                return self.settings_page(s, vault_msg=msg("warn", "Unlocked, but some passphrases don't open",
+                                          f"{', '.join(bad)}: give them a new passphrase (New passphrase) and re-pair."))
+            return self.redirect("/")
+        if self.path in ("/vault-set", "/vault-change", "/vault-remove", "/vault-lock"):
+            who = f"web UI, from {ip}"
+            try:
+                if self.path == "/vault-lock":
+                    vault_lock(who)
+                    return self.redirect("/")
+                if self.path != "/vault-remove" and f.get("new1", "") != f.get("new2", ""):
+                    raise Fail("the two new passphrases differ")
+                if self.path == "/vault-set":
+                    vault_enable(f.get("new1", ""), who)
+                    done = ("Key server passphrase set", "Every stored passphrase is sealed with it. After a restart, unlock the key "
+                            "server here before Unraid servers can get theirs.")
+                elif self.path == "/vault-change":
+                    vault_change(f.get("old", ""), f.get("new1", ""), who)
+                    done = ("Key server passphrase changed", "")
+                else:
+                    vault_disable(f.get("pw", ""), who)
+                    done = ("Key server passphrase removed", "A restart no longer locks the key server.")
+            except (Fail, OSError) as e:
+                return self.settings_page(s, vault_msg=msg("err", "Not changed", str(e)))
+            return self.settings_page(s, vault_msg=msg("ok", *done))
+        if self.path == "/pause":
+            v, n = f.get("minutes", ""), f.get("name", "")
+            if n not in client_names():
+                return self.redirect("/")
+            try:
+                if v == "resume":
+                    set_pause(n, None, f"web UI, from {ip}")
+                else:
+                    if v == "custom":
+                        if f.get("unit") not in ("m", "h", "d") or not re.fullmatch(r"\d{1,6}", f.get("amount", "").strip()):
+                            raise Fail("enter how long: a whole number of minutes, hours or days")
+                        v = f.get("amount").strip() + f["unit"]
+                    elif v != "0" and int(v or -1) not in dict(PAUSE_CHOICES):
+                        raise Fail("choose how long to pause")
+                    set_pause(n, v, f"web UI, from {ip}")
+            except (Fail, ValueError) as e:
+                return self.pause_page(s, n, str(e) if isinstance(e, Fail) else "choose how long to pause",
+                                       f.get("amount", ""), f.get("unit", "m"))
+            return self.redirect("/")
         if self.path == "/expiring":
             try:
                 set_force_due(f.get("name", ""), f.get("on") == "1")
@@ -4290,6 +5049,10 @@ def cmd_serve():
                 sweep_approvals()
             except Exception as e:
                 log(f"approval sweep failed: {e}")
+            try:
+                pause_sweep()
+            except Exception as e:
+                log(f"pause check failed: {e}")
 
     threading.Thread(target=sweep, daemon=True).start()
 
@@ -4327,6 +5090,8 @@ def cmd_serve():
     log(f"API on port {port} (TLS 1.3, client certificates); web UI on port {aport or 'off'} (password); "
         f"{len(client_names())} server(s); clients use {show_addr()}"
         + (f"; ALLOWED_IPS {', '.join(map(str, allowed))}" if allowed else ""))
+    if vault_on():
+        log("LOCKED: a key server passphrase is set, so Unraid servers get nothing until it is unlocked on the web UI")
     srv.serve_forever()
 
 
@@ -4372,7 +5137,7 @@ def main(argv):
     opts, args = parse_opts(argv[2:])
     if cmd == "serve":
         return cmd_serve()
-    secret = None   # asked before dropping privileges: the terminal belongs to root
+    secret = vpw = None   # asked before dropping privileges: the terminal belongs to root
     if cmd == "add" and len(args) == 1:
         if not opts["code"] and not opts["bundle"]:
             die("give the code the plugin shows: keyserver add NAME --code XXXX-XXXX-XXXX-XXXX (or --bundle to paste)")
@@ -4382,6 +5147,8 @@ def main(argv):
             except Fail as e:
                 die(str(e))
         secret = read_secret(f"Array passphrase for {args[0]}")
+        if vault_on():   # this process can't use the web UI's unlocked key: derive it here
+            vpw = read_secret("Key server passphrase", twice=False)
     elif cmd == "set-admin-password" and not args:
         secret = read_secret("New web UI password")
     elif cmd in ("discord-token", "telegram-token") and not args:
@@ -4392,14 +5159,25 @@ def main(argv):
     ensure_ca()
     try:
         if cmd == "add" and len(args) == 1:
-            bundle, scode = add_client(args[0], secret, opts["code"], opts["replace"], opts["minutes"], opts["expires"] or DEFAULT_EXPIRY)
+            bundle, scode = add_client(args[0], secret, opts["code"], opts["replace"], opts["minutes"], opts["expires"] or DEFAULT_EXPIRY,
+                                       vkey=vault_key(vpw) if vpw is not None else None)
             if scode:
                 print(f"Key server code for {args[0]} (valid {opts['minutes']} min): {show_code(scode)}", file=sys.stderr)
                 print("Enter it in the plugin on that Unraid server to finish pairing.", file=sys.stderr)
             if opts["bundle"]:
                 sys.stdout.write(bundle)
+        elif cmd == "pause" and len(args) in (1, 2):
+            if args[0] not in client_names():
+                raise Fail(f"no server named {args[0]}")
+            p = set_pause(args[0], args[1], "command line") if len(args) == 2 else pause_of(meta(args[0]))
+            print(f"keyserver: {args[0]} " + (f"paused: its requests are refused {pause_text(p)}" if p else "is not paused"), file=sys.stderr)
+        elif cmd == "resume" and len(args) == 1:
+            set_pause(args[0], None, "command line")
+            print(f"keyserver: {args[0]} is answered again", file=sys.stderr)
         elif cmd == "list" and not args:
             print(ca_status(), file=sys.stderr)
+            if vault_on():
+                print("key server passphrase set: after a restart it is locked until unlocked on the web UI", file=sys.stderr)
             for name in client_names():
                 m = meta(name)
                 seen = last_seen(name)
@@ -4407,7 +5185,8 @@ def main(argv):
                       + (time.strftime("%Y-%m-%d %H:%M", time.localtime(seen)) if seen else "never")
                       + ("\trenews automatically" if m.get("auto_renew", True) else "\trenewal needs approval")
                       + ("\trenewal allowed, after approval" if renewal_pending(m) else "\trenewal allowed, waiting" if renewal_waiting(m) else "")
-                      + ("\tunlock needs approval" if m.get("unlock_approval") else ""))
+                      + ("\tunlock needs approval" if m.get("unlock_approval") else "")
+                      + (f"\tPAUSED {pause_text(pause_of(m))}" if pause_of(m) else ""))
         elif cmd == "renew" and len(args) == 1:
             if opts["cancel"]:
                 cancel_renewal(args[0])
@@ -4433,7 +5212,7 @@ def main(argv):
             rest = [a for a in args if a not in kinds]
             if len(rest) == 2:   # NAME MIN|default
                 set_server_wait(rest[0], rest[1], kind or "unlock")
-                print(f"{'renewal' if kind == 'renew' else 'passphrase'} requests from {rest[0]} wait "
+                print(f"{KIND_WORD[kind or 'unlock']} requests from {rest[0]} wait "
                       f"{approval_minutes(rest[0], kind or 'unlock')} min", file=sys.stderr)
             elif len(rest) <= 1:
                 if rest:
@@ -4455,11 +5234,11 @@ def main(argv):
             if rest:
                 set_poll_seconds(rest[0], kind or "unlock")
             for k in ((kind,) if kind else KINDS):
-                print(f"plugins waiting for approval of a {'passphrase' if k == 'unlock' else 'renewal'} request ask every {poll_seconds(k)} s",
+                print(f"plugins waiting for approval of a {KIND_WORD[k]} request ask every {fmt_every(poll_seconds(k))}",
                       file=sys.stderr)
         elif cmd == "approvals" and not args:
             for r in approvals_waiting():
-                print(f"{r['name']}\t{'renewal' if r['kind'] == 'renew' else 'passphrase'}\tfrom {r.get('ip', '?')}\twaiting {int((time.time() - r['created']) / 60)} min"
+                print(f"{r['name']}\t{KIND_WORD[r['kind']]}\tfrom {r.get('ip', '?')}\twaiting {int((time.time() - r['created']) / 60)} min"
                       f"\texpires in {int((r['expires'] - time.time()) / 60) + 1} min")
         elif cmd in ("approve", "deny") and (len(args) == 1 or (len(args) == 2 and args[1] in ("passphrase", "renewal"))):
             kind = {"passphrase": "unlock", "renewal": "renew"}.get(args[1]) if len(args) == 2 else None
@@ -4487,31 +5266,38 @@ def main(argv):
             renew = opts["renew"]
             if len(args) not in (3, 4):
                 raise Fail("usage: keyserver chat NAME SERVICE CHANNEL [USER,...] [--renew]")
-            name, key, ch = args[0], args[1], "" if args[2] == "off" else args[2]
+            name, key, ch = args[0], args[1], {"off": "", "dm": DM}.get(args[2], args[2])
             users = args[3].split(",") if len(args) == 4 else []
             cur = chat_cfg(meta(name), key)
+            here = lambda c: DM if c.get("dm") else c.get("channel", "")
             if renew:
-                set_server_chat(name, key, cur.get("channel", ""), cur.get("users", []), cur.get("notes", {}),
+                set_server_chat(name, key, here(cur), cur.get("users", []), cur.get("notes", {}),
                                 renew=(ch, users, {}) if ch else None)
             else:
                 old_r = cur.get("renew")
                 set_server_chat(name, key, ch, users, None,
-                                renew=(old_r["channel"], old_r["users"], old_r.get("notes", {})) if old_r else None)
-            print(f"keyserver: {SERVICES[key].label} for {name}" + (" renewals" if renew else "") + (f": {ch}" if ch else " off"), file=sys.stderr)
+                                renew=(here(old_r), old_r["users"], old_r.get("notes", {})) if old_r else None)
+            print(f"keyserver: {SERVICES[key].label} for {name}" + (" renewals" if renew else "") + (f": {target_text(ch)}" if ch else " off"), file=sys.stderr)
         elif cmd == "discord" and len(args) in (2, 3):   # older form of chat NAME discord ...
             set_server_chat(args[0], "discord", "" if args[1] == "off" else args[1], args[2].split(",") if len(args) == 3 else [])
             print(f"keyserver: Discord for {args[0]} " + ("off" if args[1] == "off" else f"in channel {args[1]}"), file=sys.stderr)
-        elif cmd == "chat-keep" and len(args) == 2:
-            set_keep_minutes(args[0], args[1])
-            print(f"keyserver: the bots' messages for {args[0]} are " + (f"deleted {fmt_minutes(args[1])} after" if args[1] != "0" else "kept"), file=sys.stderr)
-        elif cmd == "chat-clear" and len(args) == 1:
+        elif cmd == "chat-keep" and len(args) in (2, 3) and (len(args) == 2 or args[2] in SERVICES):
+            svc = args[2] if len(args) == 3 else None
+            set_keep_minutes(args[0], args[1], svc)
+            print(f"keyserver: the bots' messages for {args[0]}" + (f" in {SERVICES[svc].label}" if svc else "") + " are "
+                  + (f"deleted {fmt_minutes(args[1])} after" if args[1] != "0" else "kept"), file=sys.stderr)
+        elif cmd == "chat-clear" and len(args) in (1, 2) and (len(args) == 1 or args[1] in SERVICES):
             if args[0] not in client_names():
                 raise Fail(f"no server named {args[0]}")
-            print(f"keyserver: deleted {chat_clean_now(args[0], wait=True)} of the bots' messages for {args[0]}", file=sys.stderr)
+            svc = args[1] if len(args) == 2 else None
+            print(f"keyserver: deleted {chat_clean_now(args[0], wait=True, svc=svc)} of the bots' messages for {args[0]}"
+                  + (f" in {SERVICES[svc].label}" if svc else ""), file=sys.stderr)
         elif cmd == "chat-test" and len(args) == 2 and args[1] in SERVICES:
             target, users = chat_target(meta(args[0]), args[1], "unlock")
-            chat_test(args[0], SERVICES[args[1]], target, users)
-            print(f"keyserver: test message posted in {args[0]}'s {SERVICES[args[1]].label} channel", file=sys.stderr)
+            ok, said = chat_test(args[0], SERVICES[args[1]], target, users)
+            print(f"keyserver: {SERVICES[args[1]].label}: {said}", file=sys.stderr)
+            if not ok:
+                sys.exit(1)
         elif cmd == "remove" and len(args) == 1:
             remove_client(args[0])
             print(f"keyserver: removed {args[0]}; its certificate is refused from its next connection", file=sys.stderr)

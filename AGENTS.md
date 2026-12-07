@@ -64,7 +64,8 @@ in the install path may block on the network or on the array.
   Legacy `GET /v1/passphrase` and `POST /v1/renew` are create + poll inside, keyed by the IP (kept for older plugins).
 - Plugin: `ask_request KIND REQFILE OUT HEADERS` keeps the poll address in RAM (`REQ_FILE`, `REQ_FILE_RENEW`),
   follows `expires_in` (how long) and `retry_after` (how often: saved by `waiting_msg` in `RETRY_FILE`, read by
-  `poll_every`, 1 to 600 s, else `APPROVAL_POLL`; the key server's value is `poll_seconds(kind)`, Global settings,
+  `poll_every`, 1 to 86400 s, else `APPROVAL_POLL`; the key server's value is `poll_seconds(kind)` (`POLL_MAX` per kind:
+  unlock 600 s, renew 86400 s, a unit picker on the page), Global settings,
   Approval, or `keyserver poll-every`), drops it on a final answer, and falls back to the legacy calls on 404/405.
   `fetch_key` returns 4 while waiting; the worker polls (`APPROVAL_POLL`) until `expires_in` runs out (capped by
   `APPROVAL_WAIT_MAX`, 48 h, matching the key server's `APPROVAL_MAX` of 2880 min; a saved poll address is kept as long); `renew --background` polls in the background (`RENEW_WAIT_PID`). Test/Verify refuse
@@ -94,14 +95,18 @@ in the install path may block on the network or on the array.
   `click_id(rid, yes)` = `rk:yes|no:<id16>`; `parse_click` still reads the older `rk:yes:NAME:ID`), `finish`,
   `delete`, optionally `members` (`picker`), and `listen(tok)`, a thread for clicks: Discord's gateway (intents 0,
   `INTERACTION_CREATE`), Slack Socket Mode (`apps.connections.open`, ack each envelope), Telegram `getUpdates` long
-  polling. Clicks go to `chat_click(svc, rid, approve, uid, uname)`, which checks the approvers and returns the text to
-  show. Buttons only: no typed answers. To add a service: a subclass, an entry in `SERVICES` (it then shows in
+  polling. Clicks go to `chat_click(svc, rid, approve, uid, uname, message)`, which checks the approvers, closes only
+  the clicked message's open entry and returns the text to show. Direct messages: `open_dm(uid)` (Discord
+  `POST /users/@me/channels`, Slack `conversations.open`, Telegram the user ID itself), cached by `dm_target`;
+  `dm_fail` turns a refusal into what to do. Buttons only: no typed answers. To add a service: a subclass, an entry in `SERVICES` (it then shows in
   `PLACES`, the settings fold, Global settings via `chat_section` + `GLOBAL_HOWTO`, and the CLI), and fake endpoints in
   `tests/smoke/fakediscord.py`.
 - Shared: `chat_announce` (the hook) posts to each ticked, configured service with a target (`chat_target(m, svc,
-  kind)`: meta `chat[svc]`, or its `renew` override for renewals); `chat_poll` (every `CHAT_POLL` s) closes the
+  kind)`: meta `chat[svc]`, or its `renew` override for renewals; `{"dm": true}` instead of `channel` gives `DM`,
+  and `chat_send` then posts one message per approver, each its own open entry keyed by service, id and message); `chat_poll` (every `CHAT_POLL` s) closes the
   messages of requests that ended, however they were decided; `chat_clean_due` (every minute) deletes recorded
-  messages after meta `keep_minutes`, and `chat_clean_now` on demand (Discord's channel is also scanned). Open and
+  messages after that chat's keep (meta `keep[svc]`, falling back to the older `keep_minutes`; `keep_minutes(m, svc)`),
+  and `chat_clean_now(name, svc=...)` on demand, for one chat or all (Discord's channel is also scanned). Open and
   posted messages per server in `clients/<name>/chat.json` (`discord.json` migrated). `migrate_meta` (in `meta()`)
   turns the older approve_* / discord_* / approval_minutes keys into places / chat / waits / keep_minutes;
   `migrate_tokens` adopts an older per-server Discord token as the global one at startup.
@@ -111,6 +116,34 @@ in the install path may block on the network or on the array.
   message* (`/chat-test`) and *Delete now* (`/chat-clear`) run in the background (`data-ajax`, `ajax=1` gives JSON).
   Tests: `tests/smoke/fakediscord.py` (Discord REST + gateway, Slack Web API + Socket Mode, Telegram Bot API), via
   `DISCORD_API` / `DISCORD_GATEWAY` / `SLACK_API` / `TELEGRAM_API`.
+- Settings sections: `setform(action, csrf, defaults)` + `setbar()` give Save / Cancel / Reset to defaults (the page's
+  script: `rkser`, `rkisdef`, `rkapply`; Reset only fills the form, Save keeps it). A server's settings fold is split the same way:
+  each `.setsec[data-sec]` (unlock, renew, each chat, with its own Delete after / Delete now) has its own `secbar()`, posts only its own fields with
+  `section=`, and `save_section()` saves just that part (a chat ticked before its channel is set answers "info").
+  Without `section`, /server-settings still saves the whole form (tests, older pages). Approver IDs must be unique: the
+  page marks a repeated one (setCustomValidity), and `people()` / `clean_people()` refuse it.
+- Smoke test: wait with `until_ok` / `soon` / `has`, never `cmd | grep -q X && break` (pipefail makes it run to its
+  timeout) and never a fixed sleep for something the test can watch; the key server runs with `CHAT_POLL=0.3` and
+  plugins are told to ask every second.
+
+### Key server passphrase (vault)
+Optional: `vault.json` (scrypt salt, parameters, a check value) turns it on. `store_secret` writes
+`secret.sealed` (`seal`: AES-256-CBC through `openssl enc`, its key passed through a pipe, never argv; HMAC-SHA256
+over name + ciphertext) instead of `secret.enc`; `load_secret` reads either. Always read and write the ciphertext
+through those two (and `has_secret`). The derived key lives only in `VAULT_KEY` (memory): after a restart
+`vault_locked()`, and `KeyHandler.locked()` answers 503 `{"locked": true, expires_in, retry_after}`; the plugin
+(`locked_says`, fetch_key 7) keeps waiting. Set / change / lock / unlock / remove are web UI only (the key must be
+in the serving process); the command line's `add` derives it itself. `vault_change` writes `secret.sealed.new`
+for all, then `vault.json`, then renames (`vault_finish`, also at unlock, keeps only copies that verify).
+Never log or store the passphrase or the derived key.
+
+### Pause
+Per Unraid server: `set_pause(name, minutes, by)` / `pause_of(m)` (meta.json `pause`: `until` epoch or 0 = until
+resumed, `since`, `by`). While paused, `KeyHandler.client()` calls `paused(name)` right after recognising the
+certificate (before the rate limit): 503 `paused: ...` with `X-Remote-Keyfile-Paused`, logged with `slog`. Pairing
+pickups are never paused. A timed pause stops applying at `until` on its own (`pause_sweep` only logs and removes
+it; `state_marks` includes it so the page updates). The plugin's `paused_says` reads it: `fetch_key` returns 6 and the worker gives up at
+once (no retries, notify `NOT_RECEIVED` titled *Key server paused*); `check_server`, `renew_try` and pairing stop too.
 
 ### Certificates and the CA
 - Renewal signs a new certificate for the **same public key** (`-force_pubkey`), so the stored ciphertext stays
@@ -149,7 +182,8 @@ The page follows the Unraid plugin style guide (github.com/maxandcheeses/unraid-
 read its principles and the component docs before changing the page, and finish with its checklist.
 - `css/unraid-plugin.css` and `js/unraid-plugin.js` are the guide's kit, copied unchanged except for the renamed
   placeholders (`#remote-keyfile`, `rk-`, `RemoteKeyfileUI`). Don't edit them here: fix the guide and copy again.
-  Styles the guide has no component for (result boxes, the pairing code) go in the page's own `<style>`.
+  Styles the guide has no component for (result boxes, the pairing code, the Notifications group rows, the rounded
+  buttons) go in the page's own `<style>`.
 - Unraid's own `dl` grid (labels right-aligned), help text under the field, one intro sentence per section.
 - Every settings section has its own Apply and Reset (`ui.section`), off until something differs from what is
   saved; a status refresh (every 30 s) never refills a section with unsaved changes.
@@ -165,7 +199,7 @@ only with the page nonce, no inline event handlers.
 
 One page (`servers_page`): a card per Unraid server (only Renew on the card, everything else in its ⋮ menu;
 its own settings in a `details.srvset` fold, `#set-NAME`, opened by *Server settings…*, in sections (`.subsec`: Unlock,
-Renewal, one per chat, Messages), saved together by `/server-settings`; *Global settings* is its own tab),
+Renewal, one per chat), each saved on its own by `/server-settings` with `section=`; *Global settings* is its own tab),
 message boxes (`msg()`) have a dismiss button,
 Add an Unraid server in the *Unraid servers* tab (`#panel-servers`); *Global settings* in its own tab (`settings_block`,
 `#panel-settings`, shown for the hash `#settings`; `/settings` redirects to `/#settings`). The Servers tab shows how many requests wait.

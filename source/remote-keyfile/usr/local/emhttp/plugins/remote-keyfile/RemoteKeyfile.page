@@ -30,6 +30,22 @@ $rkCsrf = $var['csrf_token'] ?? '';
 #remote-keyfile .rk-stack { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 #remote-keyfile textarea.rk-bundle { width: 520px; max-width: 100%; font-family: monospace; font-size: 0.85em; }
 #remote-keyfile input.rk-codein { width: 16em; }
+/* Group rows in the Notifications table (Unlocking at boot, Certificate). */
+#remote-keyfile .rk-table tr.rk-grp td { font-weight: bold; padding-top: 0.7em; }
+/* Softer corners on every button. Unraid's white and black themes draw a button's outline as four gradient lines,
+   which a rounded corner cuts: there it is a real 2px border instead (2px less padding keeps the size), over the
+   colour behind the button (--rk-fill, tinted where the button sits on a tinted box). */
+#remote-keyfile { --rk-fill: var(--background-color, #f2f2f2); }
+#remote-keyfile .rk-card-head { --rk-fill: color-mix(in srgb, var(--background-color, #f2f2f2) 94%, #808080); }
+#remote-keyfile .rk-editor { --rk-fill: color-mix(in srgb, var(--background-color, #f2f2f2) 97%, #808080); }
+#remote-keyfile input[type=button] { border-radius: 6px; }
+html.Theme--white #remote-keyfile input[type=button], html.Theme--black #remote-keyfile input[type=button] {
+  border: 2px solid transparent; padding: 6px;
+  background: linear-gradient(var(--rk-fill), var(--rk-fill)) padding-box, linear-gradient(90deg, var(--brand-red), var(--brand-orange)) border-box; }
+html.Theme--white #remote-keyfile input[type=button]:hover:not(:disabled), html.Theme--black #remote-keyfile input[type=button]:hover:not(:disabled) {
+  background: linear-gradient(90deg, var(--brand-red), var(--brand-orange)) border-box; color: var(--hover-button-text-color, #fff); }
+html.Theme--white #remote-keyfile .rk-actions input[type=button], html.Theme--black #remote-keyfile .rk-actions input[type=button] { padding: 2px 10px; }
+html.Theme--white #remote-keyfile .rk-table input[type=button], html.Theme--black #remote-keyfile .rk-table input[type=button] { padding: 0 8px; }
 </style>
 
 <div id="remote-keyfile">

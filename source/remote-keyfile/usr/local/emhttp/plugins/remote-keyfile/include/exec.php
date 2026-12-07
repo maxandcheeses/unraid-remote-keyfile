@@ -45,6 +45,16 @@ const AGENTS = '/boot/config/plugins/dynamix/notifications/agents';
 /* No format check: only what can't go into a URL or the settings file (spaces, quotes, slashes, @). */
 function usable_host($h) { return $h !== '' && strlen($h) <= 253 && !preg_match('#[\s"\'/@\\]#', $h); }
 function valid_port($p) { return preg_match('/^\d{1,5}$/D', $p) && (int)$p >= 1 && (int)$p <= 65535; }
+/* [host, port] from the form's $hk / $pk (port 8443 when empty), or fail with a sentence for the page.
+ * $need: an empty host is refused ($need is then the sentence). */
+function form_addr($hk, $pk, $need = '') {
+    $host = trim($_POST[$hk] ?? '');
+    $port = trim($_POST[$pk] ?? '') ?: '8443';
+    if ($host === '' && $need !== '') fail($need);
+    if ($host !== '' && !usable_host($host)) fail('The key server address can\'t contain spaces, quotes, slashes or @');
+    if (!valid_port($port)) fail('The API port must be 1 to 65535');
+    return [$host, $port];
+}
 
 /* This server's certificate: the name it was paired as and when it expires. */
 function client_cert() {
@@ -186,11 +196,7 @@ if ($action === 'clear-log') {
 }
 
 if ($action === 'pair') {
-    $host = trim($_POST['PAIR_HOST'] ?? '');
-    $port = trim($_POST['PAIR_PORT'] ?? '') ?: '8443';
-    if ($host === '') fail('Enter the key server\'s host name or IP address under Key server first');
-    if (!usable_host($host)) fail('The key server address can\'t contain spaces, quotes, slashes or @');
-    if (!valid_port($port)) fail('The API port must be 1 to 65535');
+    [$host, $port] = form_addr('PAIR_HOST', 'PAIR_PORT', 'Enter the key server\'s host name or IP address under Key server first');
     $r = run_script('pair', $host, '--port', $port);
     echo json_encode($r + status());
     exit;
@@ -209,20 +215,13 @@ if ($action === 'unpair') {
 }
 
 if ($action === 'set-server') {
-    $host = trim($_POST['SERVER_HOST'] ?? '');
-    $port = trim($_POST['SERVER_PORT'] ?? '') ?: '8443';
-    if ($host !== '' && !usable_host($host)) fail('The key server address can\'t contain spaces, quotes, slashes or @');
-    if (!valid_port($port)) fail('The API port must be 1 to 65535');
+    [$host, $port] = form_addr('SERVER_HOST', 'SERVER_PORT');
     echo json_encode(run_script('set-server', $host, $port) + status());
     exit;
 }
 
 if ($action === 'check-server') {
-    $host = trim($_POST['SERVER_HOST'] ?? '');
-    $port = trim($_POST['SERVER_PORT'] ?? '') ?: '8443';
-    if ($host === '') fail('Enter the key server\'s host name or IP address first');
-    if (!usable_host($host)) fail('The key server address can\'t contain spaces, quotes, slashes or @');
-    if (!valid_port($port)) fail('The API port must be 1 to 65535');
+    [$host, $port] = form_addr('SERVER_HOST', 'SERVER_PORT', 'Enter the key server\'s host name or IP address first');
     echo json_encode(run_script('check-server', $host, $port));
     exit;
 }

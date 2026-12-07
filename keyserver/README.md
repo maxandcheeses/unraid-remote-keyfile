@@ -20,6 +20,12 @@ library and the `openssl` CLI only.
   certificate's serial: no plaintext, no private key, no certificate.
   - So changing a passphrase makes a new certificate, which you install on that Unraid server.
   - So stealing `/data` gives no passphrases.
+- **Optional key server passphrase** (Global settings): the stored ciphertext is sealed once more with a key
+  derived from a passphrase you choose (scrypt, then AES-256 and HMAC-SHA256; only its salt and a check value are
+  stored). The key is held in memory only, so after every restart the key server is **locked** until you unlock
+  it on the web page; meanwhile Unraid servers are told it is locked and keep waiting (up to their unlock wait).
+  A copy of `/data` plus a stolen flash drive then still opens nothing. Forget it, and every server needs New
+  passphrase and re-pairing. `keyserver add` asks for it too.
 - **Mutual TLS 1.3** on the key port. Only certificates this server issued, and still holds the serial of,
   get an answer. Unraid checks the server against the same CA.
 - **Pairing** takes two one-time codes, one made by each side (80 bits each). The waiting bundle is stored and sent encrypted (PBKDF2, 600,000
@@ -95,7 +101,8 @@ docker exec remote-keyfile-keyserver keyserver approval tower on          # each
 docker exec remote-keyfile-keyserver keyserver approval-wait unlock 60    # how long passphrase requests wait (default 30 min)
 docker exec remote-keyfile-keyserver keyserver approval-wait renewal 600  # how long renewal requests wait (default 240 min)
 docker exec remote-keyfile-keyserver keyserver approval-wait tower unlock 120   # one server's own wait (default: the above)
-docker exec remote-keyfile-keyserver keyserver poll-every renewal 60     # how often a waiting plugin asks again (default 10 s)
+docker exec remote-keyfile-keyserver keyserver poll-every renewal 1h     # how often a waiting plugin asks again (default 10 s;
+                                                                         # unlock up to 600 s, renewal up to 24h)
 docker exec remote-keyfile-keyserver keyserver approvals                  # requests waiting; then approve NAME / deny NAME
 docker exec remote-keyfile-keyserver keyserver ca-rollover                # start a CA rollover now (normally automatic)
 docker exec -it remote-keyfile-keyserver keyserver add tower --expires 2y # certificate expiry: 1y (default), 2y, 18m, 90d...
@@ -124,8 +131,7 @@ sections:
   *Approve in* (this web page, Discord, Slack, Telegram: any of them, at least one) and its own *Wait for approval*
   (unlock 30 minutes and renewal 240 to start with; the defaults are under Global settings, *Approval*).
 - One section per chat ticked by either: its channel, who can approve, and optionally *Renewal requests* in a
-  different channel (with its own approvers).
-- *Messages*: when to delete the bots' messages.
+  different channel (with its own approvers), and when to delete that bot's messages (or delete them now).
 
 Settings for the whole key server are in the *Global settings* tab, next to *Unraid servers* at the top of the page.
 
@@ -180,9 +186,19 @@ right-click, *Copy Channel ID*; Slack: the channel's ID, under its name, *About*
 row; for Discord and Slack, ticking people in the list of the channel's members adds them). *Send a test message*
 checks the channel and people as typed, without saving them.
 
-To keep channels tidy, *Delete the bots' messages after* (never, 1 minute after it's answered, 1 hour, 1 day,
+**Direct messages** instead of a channel: set *Send requests to* to *Each approver, in a direct message* and list
+the approvers. Each gets the request in a private message from the bot, with its own buttons; the first answer
+counts, and everyone else's copy then shows the outcome without buttons. A test message, or a request, that can't
+reach someone is logged with the reason (and *Send a test message* names who didn't get it). What each service needs:
+- **Discord:** the person shares a Discord server with the bot, and allows direct messages from that server's members.
+- **Slack:** the bot scope `im:write` (reinstall the app after adding it), and *App Home*, *Messages Tab* on. With
+  no channel, the list of people to tick is the workspace's (`users:read`).
+- **Telegram:** each person first opens the bot and presses *Start* (a bot can't write to someone first); the
+  chat ID of a private chat is their user ID.
+
+To keep channels tidy, each chat's *Delete the bot's messages after* (never, 1 minute after it's answered, 1 hour, 1 day,
 7 or 30 days, or a custom number of minutes; checked every minute) removes the bots' own messages, counted from
-when a request was answered or ended, and *Delete the bots' messages now* clears them at once. An open request's
+when a request was answered or ended, and its *Delete the bot's messages now* clears them at once. An open request's
 message always stays, and so do people's messages.
 
 ```bash
@@ -190,10 +206,11 @@ docker exec -i remote-keyfile-keyserver keyserver discord-token        # paste t
 docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789              # anyone in the channel
 docker exec remote-keyfile-keyserver keyserver chat tower discord 1234567890123456789 111...,222...  # only these users
 docker exec remote-keyfile-keyserver keyserver chat tower telegram -1001234567890 --renew          # renewals in another chat
+docker exec remote-keyfile-keyserver keyserver chat tower slack dm U012ALICE,U034BOB               # a direct message to each
 docker exec remote-keyfile-keyserver keyserver approve-in tower unlock web,discord                 # where each kind is approved
 docker exec remote-keyfile-keyserver keyserver approve-in tower renewal telegram
 docker exec remote-keyfile-keyserver keyserver chat-test tower discord     # ... chat tower discord off: stop
-docker exec remote-keyfile-keyserver keyserver chat-keep tower 60          # chat-clear tower: delete now
+docker exec remote-keyfile-keyserver keyserver chat-keep tower 60 slack    # chat-clear tower slack: delete now (no chat: every chat)
 ```
 
 **The CA rolls over on its own.** The CA lasts 20 years (Global settings, *Lifetime of new CAs*, 2 to 50; or
@@ -205,6 +222,19 @@ encrypted to each server's own key, not to the CA. The Servers page shows the st
 it yet; a server that stays offline for the whole rollover has to pair again. To roll over earlier, use
 *Start rollover now* under Global settings (or `keyserver ca-rollover`): it runs the same way, and the new CA lasts
 the configured lifetime. *Switch now* (`--switch`) doesn't wait for the servers that haven't collected it.
+
+**Key server passphrase.** Global settings, *Key server passphrase*: *Turn on* seals every stored passphrase
+with it; *Change it*, *Lock now* and *Turn it off* are there too. After a restart a red banner on every page asks
+for it (*Unlock*); 5 wrong tries lock out that address for 15 minutes. Until then each Unraid server that asks
+logs and notifies *Key server locked* and keeps asking, so one that booted at the same time (a power cut) gets
+its passphrase as soon as you unlock. A server that waits longer than its unlock wait gives up (*Fetch* later).
+
+**Pause a server.** *Pause* on a server's card refuses that Unraid server's requests for 5, 10 or 30 minutes, 1 or
+12 hours, a custom time (up to 365 days), or until resumed; other servers are unaffected. Its requests (passphrase,
+check, renewal) are answered "paused", and its plugin stops asking for that start instead of retrying: it logs and
+notifies *Key server paused*, and asks again on Fetch or its next start. The card shows until when, with *Resume
+now*; a timed pause ends on its own and survives a restart. From the command line: `keyserver pause tower 30m`
+(`2h`, `1d`, `indefinitely`), `keyserver pause tower` (show), `keyserver resume tower`.
 
 **Changed the array passphrase?** The passphrase is encrypted to the Unraid server's key, so a new one needs a
 new key and certificate: use *New passphrase* (or `--replace`) and pair that server again (*Re-pair* in the

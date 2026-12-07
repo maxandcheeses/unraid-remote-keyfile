@@ -261,7 +261,7 @@ request until someone presses **Approve** there. The worker keeps asking every 1
 the key server says its request waits (30 minutes by default; set there, also per server), and sends a
 *Waiting for approval* notification. **Deny**, or nobody answering in time, ends it like a failure. Approval covers one fetch, within 10 minutes. A newer request
 from the same server revokes the open one. Requests can also be posted in **Discord**, **Slack** or **Telegram**,
-in a channel per server, with Approve and Deny buttons (see the key server's README). It makes a stolen flash drive useless on its own, at
+in a channel per server or as a direct message to each approver, with Approve and Deny buttons (see the key server's README). It makes a stolen flash drive useless on its own, at
 the cost of an unattended start after a power cut.
 
 Failures (key server unreachable, certificate refused, wrong passphrase, array not started) send an Unraid
