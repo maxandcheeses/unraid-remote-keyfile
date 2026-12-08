@@ -111,6 +111,19 @@ function run_script(...$args) {
     return ['ok' => $rc === 0, 'output' => implode("\n", $out)];
 }
 
+// A pipe keeps the pairing secret out of shell and worker process arguments.
+function confirm_pairing($code) {
+    $proc = proc_open([SCRIPT, 'pair-confirm', '--stdin'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+    if (!is_resource($proc)) return ['ok' => false, 'output' => 'Could not start pairing confirmation'];
+    fwrite($pipes[0], $code . "\n");
+    fclose($pipes[0]);
+    $out = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $rc = proc_close($proc);
+    return ['ok' => $rc === 0, 'output' => rtrim($out, "\r\n")];
+}
+
 function pair_status() {
     $p = [];
     foreach (explode("\n", run_script('pair-status')['output']) as $l)
@@ -229,7 +242,7 @@ if ($action === 'check-server') {
 if ($action === 'pair-confirm') {
     $code = trim($_POST['CODE'] ?? '');
     if (!preg_match('/^[A-Za-z0-9 -]{16,24}$/D', $code)) fail('Enter the 16-character code the key server shows');
-    echo json_encode(run_script('pair-confirm', $code) + status());
+    echo json_encode(confirm_pairing($code) + status());
     exit;
 }
 
