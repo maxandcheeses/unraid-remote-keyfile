@@ -57,13 +57,13 @@ PBKDF2_ITER=600000                                      # protocol constant (PRO
 CODE_ALPHABET=ABCDEFGHJKLMNPQRSTUVWXYZ23456789
 
 # Each notification has its own channels (NOTIFY_<EVENT>); one not set yet follows its kind (NOTIFY_FAIL/WARN/OK)
-NOTIFY_EVENTS="WAITING:warn NOT_APPROVED:fail UNREACHABLE:fail NOT_RECEIVED:fail NOT_FETCHED:fail WRONG:fail NOT_STARTED:fail STARTED:ok CERT_EXPIRING:warn CERT_EXPIRED:fail CERT_RENEWED:ok"
-KEYS="ENABLED SERVER_HOST SERVER_PORT ATTEMPT_TIMEOUT RETRY_FOR RETRY_INTERVAL LATE_START NOTIFY_FAIL NOTIFY_WARN NOTIFY_OK NOTIFY_WAITING NOTIFY_NOT_APPROVED NOTIFY_UNREACHABLE NOTIFY_NOT_RECEIVED NOTIFY_NOT_FETCHED NOTIFY_WRONG NOTIFY_NOT_STARTED NOTIFY_STARTED NOTIFY_CERT_EXPIRING NOTIFY_CERT_EXPIRED NOTIFY_CERT_RENEWED  NOTIFY_WAITING_LEVEL NOTIFY_NOT_APPROVED_LEVEL NOTIFY_UNREACHABLE_LEVEL NOTIFY_NOT_RECEIVED_LEVEL NOTIFY_NOT_FETCHED_LEVEL NOTIFY_WRONG_LEVEL NOTIFY_NOT_STARTED_LEVEL NOTIFY_STARTED_LEVEL NOTIFY_CERT_EXPIRING_LEVEL NOTIFY_CERT_EXPIRED_LEVEL NOTIFY_CERT_RENEWED_LEVEL KEYFILE_MINUTES CHECK_FIRST"
+NOTIFY_EVENTS="WAITING:warn NOT_APPROVED:fail UNREACHABLE:fail NOT_RECEIVED:fail NOT_FETCHED:fail WRONG:fail NOT_STARTED:fail STARTED:ok CERT_EXPIRING:warn CERT_EXPIRED:fail CERT_RENEWED:ok CLOCK:warn"
+KEYS="ENABLED SERVER_HOST SERVER_PORT ATTEMPT_TIMEOUT RETRY_FOR RETRY_INTERVAL LATE_START NOTIFY_FAIL NOTIFY_WARN NOTIFY_OK NOTIFY_WAITING NOTIFY_NOT_APPROVED NOTIFY_UNREACHABLE NOTIFY_NOT_RECEIVED NOTIFY_NOT_FETCHED NOTIFY_WRONG NOTIFY_NOT_STARTED NOTIFY_STARTED NOTIFY_CERT_EXPIRING NOTIFY_CERT_EXPIRED NOTIFY_CERT_RENEWED NOTIFY_CLOCK  NOTIFY_WAITING_LEVEL NOTIFY_NOT_APPROVED_LEVEL NOTIFY_UNREACHABLE_LEVEL NOTIFY_NOT_RECEIVED_LEVEL NOTIFY_NOT_FETCHED_LEVEL NOTIFY_WRONG_LEVEL NOTIFY_NOT_STARTED_LEVEL NOTIFY_STARTED_LEVEL NOTIFY_CERT_EXPIRING_LEVEL NOTIFY_CERT_EXPIRED_LEVEL NOTIFY_CERT_RENEWED_LEVEL NOTIFY_CLOCK_LEVEL KEYFILE_MINUTES CHECK_FIRST"
 ENABLED=yes SERVER_HOST="" SERVER_PORT=8443 ATTEMPT_TIMEOUT=3 RETRY_FOR=300 RETRY_INTERVAL=5 LATE_START=yes
 # Channels per kind of notification: any of browser,email,agents (empty: none). Sent through Unraid's notify,
 # which delivers to them (email and agents as set up under Settings -> Notifications).
 NOTIFY_FAIL=browser,email,agents   # failures (importance alert): no passphrase, wrong passphrase, array not started, certificate expired
-NOTIFY_WARN=browser,email          # certificate expiring and not renewed (warning)
+NOTIFY_WARN=browser,email          # certificate expiring and not renewed, clocks differ (warning)
 NOTIFY_OK=""                       # successes (normal): array unlocked, certificate renewed
 CHECK_FIRST=no      # boot: wait for Unraid to read the array, check it can start, then fetch (needs late start)
 KEYFILE_MINUTES=5   # the keyfile is deleted if the array has not started this many minutes after it arrived
@@ -221,14 +221,18 @@ server_ca_known() {  # host port : is the key server's certificate from a CA we 
   openssl verify -CAfile "$CA_PEM" <(echo "$crt") >/dev/null 2>&1
 }
 
+now_s() { echo "${REMOTE_KEYFILE_NOW:-$(date +%s)}"; }   # this server's time; REMOTE_KEYFILE_NOW fakes it (testing)
 cert_days_left() {  # whole days until this server's certificate expires (negative: expired)
   local end; end=$(cert_end); [ -n "$end" ] || return 1
-  echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+  echo $(( ($(date -d "$end" +%s) - $(now_s)) / 86400 ))
 }
 cert_end() { openssl x509 -in "$CLIENT_PEM" -noout -enddate 2>/dev/null | sed 's/^notAfter=//'; }
 expired_msg() {  # prints the explanation if this server's certificate has expired
-  local d; d=$(cert_days_left) || return 1
-  [ "$d" -lt 0 ] || [ "$(date -d "$(cert_end)" +%s)" -le "$(date +%s)" ] || return 1
+  local d end srv; d=$(cert_days_left) || return 1
+  end=$(date -d "$(cert_end)" +%s)
+  [ "$d" -lt 0 ] || [ "$end" -le "$(now_s)" ] || return 1
+  # Expired by this server's clock, but not by the key server's: the clock is wrong, not the certificate
+  srv=$(server_time) && [ "$srv" -lt "$end" ] && return 1
   echo "this server's certificate expired on $(cert_end), so the key server refuses it - pair again (on the key server: New passphrase; here: Re-pair)"
 }
 
@@ -237,6 +241,35 @@ curl_reason() {
     6) echo "host name not found" ;; 7) echo "connection refused or no route" ;; 28) echo "timed out" ;;
     35|56|58|60) echo "TLS failed (certificate refused or not trusted)" ;; *) echo "curl exit $1" ;;
   esac
+}
+
+# Clocks: certificates are checked against each side's clock, so a wrong clock looks like a refused or expired
+# certificate. The key server's time comes from the Date header of its replies (any version, no protocol change).
+CLOCK_SKEW_MAX=300   # seconds
+header_time() {  # file of response headers : the Date header as epoch seconds
+  local d; d=$(tr -d '\r' < "$1" 2>/dev/null | sed -n 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//p' | tail -n1)
+  [ -n "$d" ] && date -d "$d" +%s 2>/dev/null
+}
+server_time() {  # the key server's time, from a reply over plain TLS (no certificate checked or sent: only its clock is read)
+  local h t; h=$(mktemp) || return 1
+  curl -sk --proto '=https' --tlsv1.3 --connect-timeout "$ATTEMPT_TIMEOUT" -m "$((ATTEMPT_TIMEOUT * 2))" -o /dev/null -D "$h" \
+    "$(server_url)/v1/check" >/dev/null 2>&1
+  t=$(header_time "$h"); rm -f "$h"; [ -n "$t" ] && echo "$t"
+}
+span() {  # seconds : "2 h 14 min", "6 min", "3 days"
+  local s=$1
+  if [ "$s" -ge 172800 ]; then echo "$((s / 86400)) days"
+  elif [ "$s" -ge 3570 ]; then s=$(((s + 30) / 60)); echo "$((s / 60)) h $((s % 60)) min"
+  else echo "$(((s + 59) / 60)) min"; fi
+}
+clock_msg() {  # key server's epoch time : prints the warning when the clocks differ by more than CLOCK_SKEW_MAX
+  [[ ${1:-} =~ ^[0-9]+$ ]] || return 1
+  local d=$(( $1 - $(now_s) )) a
+  a=${d#-}; [ "$a" -gt "$CLOCK_SKEW_MAX" ] || return 1
+  echo "this server's clock is $(span "$a") $([ "$d" -gt 0 ] && echo behind || echo ahead of) the key server's, so certificates can look not yet valid or expired: check the date and time on both (here: Settings, Date and Time)"
+}
+tls_clock() {  # curl exit code : after a TLS failure, the clock warning if the clocks differ (else nothing)
+  case $1 in 35|56|58|60) clock_msg "$(server_time)" ;; *) return 1 ;; esac
 }
 
 client_name() {  # the name this server was paired as (its certificate's CN)
@@ -380,10 +413,16 @@ fetch_key() {  # outfile [any] : GET /v1/passphrase over mutual TLS and decrypt 
 }
 
 check_server() {  # GET /v1/check over mutual TLS: connection both ways + a passphrase ready for us; nothing secret sent
-  local body code rc w
-  body=$(mktemp) || return 1
-  code=$(kcurl -o "$body" -w '%{http_code}' "$(server_url)/v1/check"); rc=$?
-  if [ $rc != 0 ]; then rm -f "$body"; expired_msg && return 2; echo "key server unreachable: $(curl_reason $rc)"; return 1; fi
+  local body code rc w hd clock
+  body=$(mktemp) || return 1; hd=$(mktemp) || { rm -f "$body"; return 1; }
+  code=$(kcurl -o "$body" -D "$hd" -w '%{http_code}' "$(server_url)/v1/check"); rc=$?
+  if [ $rc != 0 ]; then
+    rm -f "$body" "$hd"; expired_msg && return 2
+    if clock=$(tls_clock $rc); then logq "WARNING clock: $clock"; echo "key server unreachable: $(curl_reason $rc) - $clock"; return 1; fi
+    echo "key server unreachable: $(curl_reason $rc)"; return 1
+  fi
+  if clock=$(clock_msg "$(header_time "$hd")"); then logq "WARNING clock: $clock"; CLOCK_NOTE=" Warning: $clock."; else CLOCK_NOTE=""; fi
+  rm -f "$hd"
   case $code in
     200) RENEW_NOTE=""
          if grep -q '"renewal_needs_approval": true' "$body"; then
@@ -396,8 +435,8 @@ check_server() {  # GET /v1/check over mutual TLS: connection both ways + a pass
          [ -n "$w" ] && [ "$w" != "$(cat "$WINDOW_FILE" 2>/dev/null)" ] && echo "$w" > "$WINDOW_FILE" 2>/dev/null
          w=$(grep -o '"cas": \[[^]]*\]' "$body" | grep -o '[0-9a-f]\{64\}' | sort | paste -sd, -)
          [ -n "$w" ] && [ "$w" != "$(ca_fps)" ] && update_ca "$w"
-         rm -f "$body"; echo "connected with this server's certificate; the key server holds a passphrase encrypted for it, ready to send.$RENEW_NOTE" ;;
-    403) rm -f "$body"; echo "the key server refused this server's certificate (removed or replaced there?)"; return 2 ;;
+         rm -f "$body"; echo "connected with this server's certificate; the key server holds a passphrase encrypted for it, ready to send.$RENEW_NOTE$CLOCK_NOTE" ;;
+    403) rm -f "$body"; echo "the key server refused this server's certificate (removed or replaced there?)$CLOCK_NOTE"; return 2 ;;
     409) echo "connected, but $(head -c 200 "$body")"; rm -f "$body"; return 2 ;;
     404) rm -f "$body"; echo "connected, but this key server is too old to check without sending the passphrase (update it)"; return 1 ;;
     503) if paused_says "$body"; then rm -f "$body"; return 6; fi
@@ -867,6 +906,9 @@ cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn wh
     exit 1
   fi
   out=$(check_server); rc=$?
+  if [[ $out =~ (this server\'s clock is [^,]*) ]]; then   # daily only: Test and Check server show it on the page
+    notify CLOCK "Clocks differ" "${BASH_REMATCH[1]^}. Certificates can look not yet valid or expired: check the date and time here (Settings, Date and Time) and on the key server."
+  fi
   if [ $rc = 0 ] && [[ $out == *"A renewal is "* ]]; then
     if [ -n "$(renew_waiter)" ]; then exit 0; fi   # one started from the page already waits for approval
     out=$( (cmd_renew) 2>&1 ); rc=$?   # waits while the key server asks for approval
@@ -876,7 +918,7 @@ cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn wh
     out="the key server has not allowed a renewal yet"
   fi
   local window; window=$(cat "$WINDOW_FILE" 2>/dev/null); [[ $window =~ ^[0-9]+$ ]] || window=30
-  [ "$left" -le "$window" ] || exit 0   # not due yet: nothing to warn about
+  [ "$left" -ge 0 ] && [ "$left" -le "$window" ] || exit 0   # not due yet (or expired only by a wrong clock): nothing to warn about
   # Renewal is due (or needs approval) and has not happened: warn at 14 and 7 days, then every day from 3.
   if [ "$left" -eq 14 ] || [ "$left" -eq 7 ] || [ "$left" -le 3 ]; then
     log "certificate expires in $left day(s) and is not renewed: $(head -n1 <<< "$out")"
@@ -887,7 +929,7 @@ cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn wh
 
 cmd_check_server() {  # [host [port]] : connect to the key server (default: the saved one); asks for nothing secret
   read_conf
-  local host=${1-$SERVER_HOST} port=${2:-$SERVER_PORT} rc http
+  local host=${1-$SERVER_HOST} port=${2:-$SERVER_PORT} rc http clock
   [ -n "$host" ] || { echo "Enter the key server's host name or IP address first"; exit 1; }
   valid_host "$host" || { echo "$host can't be used in an address (spaces, quotes, slashes or @)"; exit 1; }
   valid_port "$port" || { echo "The API port must be 1 to 65535"; exit 1; }
@@ -897,7 +939,9 @@ cmd_check_server() {  # [host [port]] : connect to the key server (default: the 
     http=$(curl -s -o /dev/null -w '%{http_code}' --proto '=https' --tlsv1.3 --cacert "$CA_PEM" --connect-timeout 5 -m 10 \
       -X POST "$(server_url)/v1/pair"); rc=$?
     case $rc in
-      51|60) if server_ca_known "$host" "$port"; then
+      51|60) if clock=$(tls_clock 60); then
+               echo "Reached $host:$port, but its certificate can't be checked: $clock"
+             elif server_ca_known "$host" "$port"; then
                echo "Reached $host:$port, but $host is not a name in the key server's certificate (SERVER_NAMES on the key server)"
              else
                echo "Reached $host:$port, but its certificate is not from a CA this server trusts: the key server changed its CA (CA rollover) while this server was offline, or this is a different key server - pair again"

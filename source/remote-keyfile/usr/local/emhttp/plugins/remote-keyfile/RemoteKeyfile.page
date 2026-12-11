@@ -225,7 +225,8 @@ html.Theme--white #remote-keyfile .rk-table input[type=button], html.Theme--blac
     ['Certificate'],
     ['CERT_EXPIRING', 'Certificate expiring', 'not renewed yet: 14 and 7 days before, then daily from 3'],
     ['CERT_EXPIRED', 'Certificate expired', 'the key server refuses this server until it is paired again'],
-    ['CERT_RENEWED', 'Certificate renewed', 'renewed on its own, before it expired']];
+    ['CERT_RENEWED', 'Certificate renewed', 'renewed on its own, before it expired'],
+    ['CLOCK', 'Clocks differ', 'the daily check found this server\'s clock more than 5 minutes off the key server\'s']];
   (function () {
     var body = $('#rk-nbody'), hid = $('#rk-n-hidden');
     NOTIFICATIONS.forEach(function (n) {
