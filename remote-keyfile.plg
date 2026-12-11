@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "remote-keyfile">
 <!ENTITY author    "Maxwell Luong">
-<!ENTITY version   "2026.12.07">
+<!ENTITY version   "2026.12.10">
 <!ENTITY supportURL "https://github.com/maxandcheeses/unraid-remote-keyfile/issues">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/maxandcheeses/unraid-remote-keyfile/main/remote-keyfile.plg">
 <!-- The .txz is attached as a GitHub Release asset (tag vVERSION), not committed to main. -->
@@ -15,6 +15,17 @@
 
   <CHANGES>
 ###&version;
+- Plugin: warns when this server's clock and the key server's differ
+  by more than 5 minutes (Test, Check server, the log), and says so
+  instead of a TLS failure or a CA change when the clock is the cause.
+  A certificate that only looks expired by this server's clock is no
+  longer called expired. New Clocks differ notification (warning),
+  sent by the daily check. It never stops the passphrase being fetched.
+- Key server: a Copy button beside the key server code after adding a
+  server. Copy buttons now reset, and fall back to a selection on
+  plain http.
+
+###2026.12.07
 - Plugin: a Support link on Unraid's Plugins page.
 - Community Applications listings for the plugin and the key server
   updated: approvals, pause, key server passphrase, your own web UI

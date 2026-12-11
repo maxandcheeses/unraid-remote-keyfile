@@ -4,7 +4,7 @@
 set -euo pipefail
 
 NAME="remote-keyfile"
-VERSION="2026.12.07"
+VERSION="2026.12.10"
 PKG="${NAME}-${VERSION}-noarch.txz"
 SRC="source/${NAME}"
 PLG="${NAME}.plg"
