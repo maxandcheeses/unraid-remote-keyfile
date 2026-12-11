@@ -732,6 +732,15 @@ expect "...served from the next connection, no restart" "web.example.test" "$(we
 expect "web UI: Use the key server's own" "Back to the key server.*certificate" "$(WEB "[('remove', '1')]" /web-cert)"
 expect "...served from the next connection" "keyserver.test" "$(web_cn)"
 
+echo "== web UI: add a server, Copy beside the key server code"
+docker exec "$node" mkdir -p /cfg4
+code=$(DIR=/cfg4 P pair keyserver.test --port 8443 2>&1 | sed -n 's/^Pairing code of this server: //p')
+login
+out=$(post /add --data-urlencode name=smoke4 --data-urlencode "p1=$pass" --data-urlencode "p2=$pass" --data-urlencode "code=$code")
+expect "web add: the code has a Copy button" '<span class="code" id="scode">[A-Z0-9]{4}(-[A-Z0-9]{4}){3}</span> <button type="button" class="small" data-copy="scode">Copy</button>' "$out"
+expect "...one handler for every Copy button (delegated)" 'closest\("\[data-copy\]"\)' "$out"
+K remove smoke4 >/dev/null 2>&1
+
 echo "== removal"
 K remove smoke >/dev/null 2>&1
 expect "removed server is refused" "refused" "$(P check-server 2>&1 || true)"

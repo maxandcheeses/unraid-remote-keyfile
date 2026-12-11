@@ -3833,8 +3833,16 @@ class AdminHandler(BaseHandler):
                '<div class="modal" id="hist" role="dialog" aria-modal="true" aria-labelledby="hist-t"><div class="dialog wide">'
                '<h3><span id="hist-t">History</span><button type="button" class="x" id="hist-x" title="Close (Esc)" aria-label="Close">&times;</button></h3>'
                '<div class="hbody" id="hist-b"></div></div></div>'
-               f'<script nonce="{nonce}">document.querySelectorAll("[data-copy]").forEach(function(b){{b.addEventListener("click",function(){{'
-               'var t=document.getElementById(b.dataset.copy);t.select();navigator.clipboard.writeText(t.value);b.textContent="Copied";})});'
+               # Copy (a code or the bundle): navigator.clipboard needs https, else copy from a selection; "Select it" if neither works
+               f'<script nonce="{nonce}">function rksel(t){{if(t.select){{t.select();return;}}var r=document.createRange();r.selectNodeContents(t);'
+               'var w=getSelection();w.removeAllRanges();w.addRange(r);}'
+               'document.addEventListener("click",function(e){var b=e.target.closest("[data-copy]");if(!b)return;'
+               'var t=document.getElementById(b.dataset.copy),v=("value" in t?t.value:t.textContent).trim();'
+               'function ok(){b.textContent="Copied";clearTimeout(b.rkt);b.rkt=setTimeout(function(){b.textContent="Copy";},1500);}'
+               'function fb(){var ta=document.createElement("textarea");ta.value=v;ta.style.cssText="position:fixed;top:-1000px";'
+               'document.body.appendChild(ta);ta.select();var done=false;try{done=document.execCommand("copy");}catch(x){}ta.remove();'
+               'if(done)ok();else{rksel(t);b.textContent="Select it";}}'
+               'if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(v).then(ok,fb);else fb();});'
                # yes / no before what can't be undone: the button says the verb ("Remove"); Escape cancels; focus starts on Cancel
                'var dlg=document.getElementById("dlg"),dy=document.getElementById("dlg-y"),dn=document.getElementById("dlg-n"),pend=null;'
                'function dclose(go){dlg.classList.remove("open");var f=pend;pend=null;if(go&&f)f.submit();}'
@@ -4587,7 +4595,8 @@ class AdminHandler(BaseHandler):
                   + '<div class="section">Key server code</div>'
                   f'<div class="intro">The plugin on {esc(name)} collects its certificate within a few seconds, locked. To unlock it, '
                   'enter this code there (Remote Keyfile, Code shown by the key server).</div>'
-                  + row("Code:", f'<span class="code">{esc(show_code(scode))}</span>',
+                  + row("Code:", f'<span class="code" id="scode">{esc(show_code(scode))}</span> '
+                        '<button type="button" class="small" data-copy="scode">Copy</button>',
                         'single use, valid 15 minutes. Both codes are needed: the plugin\'s identified that Unraid server to this key '
                         'server, this one identifies this key server to it')
                   + '<div class="section">Or copy and paste the certificate</div>'
