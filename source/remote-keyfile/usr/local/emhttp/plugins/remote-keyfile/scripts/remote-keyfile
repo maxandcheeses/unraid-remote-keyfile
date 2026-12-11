@@ -747,7 +747,11 @@ cmd_status() {
 # --- client bundle, by paste or by pairing code (PROTOCOL.md) ---------------------------------------------------
 pair_hmac() {  # code label [file] -> hex
   local code=$1 label=$2
-  { printf '%s' "$label"; [ -n "${3:-}" ] && cat "$3"; } | openssl dgst -sha256 -hmac "$code" -r | cut -c1-64
+  # Codes contain no newline. Keep the key off argv and preserve the exact message bytes.
+  { printf '%s\n%s' "$code" "$label"; [ -n "${3:-}" ] && cat "$3"; } | php -r '
+    $key = rtrim(fgets(STDIN), "\n");
+    echo hash_hmac("sha256", stream_get_contents(STDIN), $key), "\n";
+  '
 }
 norm_code() { local c; c=$(tr -dc 'A-Za-z0-9' <<<"$1" | tr '[:lower:]' '[:upper:]'); [[ $c =~ ^[$CODE_ALPHABET]{16}$ ]] && echo "$c"; }
 show_code() { echo "${1:0:4}-${1:4:4}-${1:8:4}-${1:12:4}"; }
@@ -1075,7 +1079,13 @@ case "${1:-}" in
   unpair) cmd_unpair ;;
   re-pair) read_conf; [ -n "$SERVER_HOST" ] || { echo "No key server set yet: use pair SERVER"; exit 1; }
            cmd_pair "$SERVER_HOST" --port "$SERVER_PORT" ;;
-  pair-confirm) cmd_pair_confirm "${2:-}" ;;
+  pair-confirm)
+    if [ "${2:-}" = --stdin ]; then
+      IFS= read -r confirm_code || { echo "Could not read pairing code"; exit 1; }
+      cmd_pair_confirm "$confirm_code"
+    else
+      cmd_pair_confirm "${2:-}"
+    fi ;;
   pair-poll) cmd_pair_poll ;;
   pair-status) cmd_pair_status ;;
   pair-cancel) pkill -f "$SELF pair-poll" 2>/dev/null; rm -rf "$PAIR_DIR"; echo "pairing cancelled" ;;
