@@ -18,7 +18,7 @@
 #   remote-keyfile check-server [HOST [PORT]]   can this server reach the key server? (nothing secret sent)
 #   remote-keyfile renew    renew this server's certificate now: when due (its last days) or allowed on the key server;
 #                           if the key server asks for approval first, waits for it (--background: in the background)
-#   remote-keyfile auto-renew   the daily job: renews when due, warns before it expires (quiet otherwise)
+#   remote-keyfile auto-renew   the daily job: renews when due, warns before it expires (quiet otherwise), clears old log entries
 #   remote-keyfile unpair   delete this server's pairing (certificate and key; the address is kept); asks nothing
 #   remote-keyfile pair-status | pair-cancel
 #   remote-keyfile install-bundle FILE   install a client bundle copied from the key server
@@ -57,16 +57,17 @@ PBKDF2_ITER=600000                                      # protocol constant (PRO
 CODE_ALPHABET=ABCDEFGHJKLMNPQRSTUVWXYZ23456789
 
 # Each notification has its own channels (NOTIFY_<EVENT>); one not set yet follows its kind (NOTIFY_FAIL/WARN/OK)
-NOTIFY_EVENTS="WAITING:warn NOT_APPROVED:fail UNREACHABLE:fail NOT_RECEIVED:fail NOT_FETCHED:fail WRONG:fail NOT_STARTED:fail STARTED:ok CERT_EXPIRING:warn CERT_EXPIRED:fail CERT_RENEWED:ok CLOCK:warn"
-KEYS="ENABLED SERVER_HOST SERVER_PORT ATTEMPT_TIMEOUT RETRY_FOR RETRY_INTERVAL LATE_START NOTIFY_FAIL NOTIFY_WARN NOTIFY_OK NOTIFY_WAITING NOTIFY_NOT_APPROVED NOTIFY_UNREACHABLE NOTIFY_NOT_RECEIVED NOTIFY_NOT_FETCHED NOTIFY_WRONG NOTIFY_NOT_STARTED NOTIFY_STARTED NOTIFY_CERT_EXPIRING NOTIFY_CERT_EXPIRED NOTIFY_CERT_RENEWED NOTIFY_CLOCK  NOTIFY_WAITING_LEVEL NOTIFY_NOT_APPROVED_LEVEL NOTIFY_UNREACHABLE_LEVEL NOTIFY_NOT_RECEIVED_LEVEL NOTIFY_NOT_FETCHED_LEVEL NOTIFY_WRONG_LEVEL NOTIFY_NOT_STARTED_LEVEL NOTIFY_STARTED_LEVEL NOTIFY_CERT_EXPIRING_LEVEL NOTIFY_CERT_EXPIRED_LEVEL NOTIFY_CERT_RENEWED_LEVEL NOTIFY_CLOCK_LEVEL KEYFILE_MINUTES CHECK_FIRST"
+NOTIFY_EVENTS="WAITING:warn NOT_APPROVED:fail UNREACHABLE:fail NOT_RECEIVED:fail NOT_FETCHED:fail WRONG:fail NOT_STARTED:fail STARTED:ok CERT_EXPIRING:warn CERT_EXPIRED:fail CERT_RENEWED:ok"
+KEYS="ENABLED SERVER_HOST SERVER_PORT ATTEMPT_TIMEOUT RETRY_FOR RETRY_INTERVAL LATE_START NOTIFY_FAIL NOTIFY_WARN NOTIFY_OK NOTIFY_WAITING NOTIFY_NOT_APPROVED NOTIFY_UNREACHABLE NOTIFY_NOT_RECEIVED NOTIFY_NOT_FETCHED NOTIFY_WRONG NOTIFY_NOT_STARTED NOTIFY_STARTED NOTIFY_CERT_EXPIRING NOTIFY_CERT_EXPIRED NOTIFY_CERT_RENEWED  NOTIFY_WAITING_LEVEL NOTIFY_NOT_APPROVED_LEVEL NOTIFY_UNREACHABLE_LEVEL NOTIFY_NOT_RECEIVED_LEVEL NOTIFY_NOT_FETCHED_LEVEL NOTIFY_WRONG_LEVEL NOTIFY_NOT_STARTED_LEVEL NOTIFY_STARTED_LEVEL NOTIFY_CERT_EXPIRING_LEVEL NOTIFY_CERT_EXPIRED_LEVEL NOTIFY_CERT_RENEWED_LEVEL KEYFILE_MINUTES CHECK_FIRST LOG_CLEAR_DAYS"
 ENABLED=yes SERVER_HOST="" SERVER_PORT=8443 ATTEMPT_TIMEOUT=3 RETRY_FOR=300 RETRY_INTERVAL=5 LATE_START=yes
 # Channels per kind of notification: any of browser,email,agents (empty: none). Sent through Unraid's notify,
 # which delivers to them (email and agents as set up under Settings -> Notifications).
 NOTIFY_FAIL=browser,email,agents   # failures (importance alert): no passphrase, wrong passphrase, array not started, certificate expired
-NOTIFY_WARN=browser,email          # certificate expiring and not renewed, clocks differ (warning)
+NOTIFY_WARN=browser,email          # certificate expiring and not renewed (warning)
 NOTIFY_OK=""                       # successes (normal): array unlocked, certificate renewed
 CHECK_FIRST=no      # boot: wait for Unraid to read the array, check it can start, then fetch (needs late start)
 KEYFILE_MINUTES=5   # the keyfile is deleted if the array has not started this many minutes after it arrived
+LOG_CLEAR_DAYS=30   # the daily job clears log entries older than this: 1, 5, 10 or 30 days
 
 start_wait() {  # seconds; REMOTE_KEYFILE_START_WAIT overrides (testing)
   local m=$KEYFILE_MINUTES
@@ -109,6 +110,21 @@ notify() {  # EVENT subject description (EVENT: one of NOTIFY_EVENTS; its channe
   [ $mask = 0 ] && return 0
   # "-i 'importance channels'": Unraid's notify then uses these channels instead of its per-importance ones
   if [ -x "$n" ]; then "$n" -e "Remote Keyfile" -s "$2" -d "$3" -i "$level $mask" -l "/Settings/RemoteKeyfile" >/dev/null 2>&1 || true; fi
+}
+
+notify_unraid() {  # importance subject description : through Unraid's own channels for that importance (Settings, Notifications)
+  local n=/usr/local/emhttp/webGui/scripts/notify
+  if [ -x "$n" ]; then "$n" -e "Remote Keyfile" -s "$2" -d "$3" -i "$1" -l "/Settings/RemoteKeyfile" >/dev/null 2>&1 || true; fi
+}
+
+trim_log() {  # clears entries older than LOG_CLEAR_DAYS (each line starts "YYYY-MM-DD HH:MM:SS")
+  local d=$LOG_CLEAR_DAYS cut n t
+  case $d in 1|5|10|30) ;; *) d=30 ;; esac
+  [ -s "$LOG_FILE" ] || return 0
+  cut=$(date -d "@$(( $(now_s) - d * 86400 ))" '+%Y-%m-%d %H:%M:%S')
+  t=$(mktemp "$LOG_FILE.trim.XXXXXX") || return 0
+  n=$(awk -v c="$cut" 'substr($0, 1, 19) >= c' "$LOG_FILE" | tee "$t" | wc -l)
+  if [ "$n" -lt "$(wc -l < "$LOG_FILE")" ]; then chmod 644 "$t"; mv -f "$t" "$LOG_FILE"; else rm -f "$t"; fi
 }
 
 read_conf() {
@@ -895,8 +911,9 @@ cmd_renew() {  # [--background] : collect a renewed certificate (same key, so th
   echo "$out"; exit $rc
 }
 
-cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn while there is time to act
+cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn while there is time to act; trim the log
   read_conf
+  trim_log
   [ "$ENABLED" = yes ] && paired && [ -n "$SERVER_HOST" ] || exit 0
   local left out rc
   left=$(cert_days_left) || exit 0
@@ -907,7 +924,7 @@ cmd_auto_renew() {  # daily (cron): renew when the key server allows it; warn wh
   fi
   out=$(check_server); rc=$?
   if [[ $out =~ (this server\'s clock is [^,]*) ]]; then   # daily only: Test and Check server show it on the page
-    notify CLOCK "Clocks differ" "${BASH_REMATCH[1]^}. Certificates can look not yet valid or expired: check the date and time here (Settings, Date and Time) and on the key server."
+    notify_unraid warning "Clocks differ" "${BASH_REMATCH[1]^}. Certificates can look not yet valid or expired: check the date and time here (Settings, Date and Time) and on the key server."
   fi
   if [ $rc = 0 ] && [[ $out == *"A renewal is "* ]]; then
     if [ -n "$(renew_waiter)" ]; then exit 0; fi   # one started from the page already waits for approval

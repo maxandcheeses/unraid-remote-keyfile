@@ -273,6 +273,7 @@ cancel` (the page's Cancel fetch) stops it while the array is still stopped and 
 Clocks: `check_server` reads the key server's time from the `Date` header (`header_time`; after a TLS failure,
 `server_time` asks without certificates) and `clock_msg` warns past `CLOCK_SKEW_MAX` (300 s); warn only, never
 refuse. `expired_msg` doesn't call a certificate expired that the key server's clock says is still valid. The daily
-check sends `CLOCK`. Use `now_s` (not `date +%s`) for certificate dates: the smoke test fakes it with `REMOTE_KEYFILE_NOW`.
+check sends *Clocks differ* with `notify_unraid warning` (Unraid's default channels for warnings; not one of
+`NOTIFY_EVENTS`, so no row under Notifications). `cmd_auto_renew` also runs `trim_log` (`LOG_CLEAR_DAYS`: 1, 5, 10, 30). Use `now_s` (not `date +%s`) for certificate dates: the smoke test fakes it with `REMOTE_KEYFILE_NOW`.
 Starting the array: `emcmd "cmdStart=Start&startState=<mdState>"`, as Unraid's Start button; without startState
 emhttpd refuses with "stale configuration".

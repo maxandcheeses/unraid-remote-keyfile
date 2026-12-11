@@ -156,6 +156,13 @@ html.Theme--white #remote-keyfile .rk-table input[type=button], html.Theme--blac
   <span class="rk-help">browser: the popup and the list under the bell; email and agents (Discord, Pushover, Telegram and others) as set up under <a href="/Settings/Notifications">Settings, Notifications</a></span>
   <span class="rk-help rk-warn" id="rk-chwarn"></span></dd></dl>
 <dl><dt>&nbsp;</dt><dd><div class="rk-nbtns"><input type="button" id="rk-nt-apply" value="Apply" disabled><input type="button" id="rk-nt-reset" value="Reset" disabled></div></dd></dl>
+
+<div class="rk-section">Log</div>
+<div class="rk-intro">How long the plugin's log keeps its entries.</div>
+<dl><dt>Clear entries older than:</dt><dd><select id="rk-log-days">
+  <option value="1">1 day</option><option value="5">5 days</option><option value="10">10 days</option><option value="30">30 days</option></select>
+  <span class="rk-help">cleared by the daily check; the system log is not touched</span></dd></dl>
+<dl><dt>&nbsp;</dt><dd><div class="rk-nbtns"><input type="button" id="rk-lg-apply" value="Apply" disabled><input type="button" id="rk-lg-reset" value="Reset" disabled></div></dd></dl>
 </div>
 
 <div class="rk-section rk-head"><span class="rk-grow">Log</span><input type="button" id="rk-clear-log" value="Clear log"></div>
@@ -225,8 +232,7 @@ html.Theme--white #remote-keyfile .rk-table input[type=button], html.Theme--blac
     ['Certificate'],
     ['CERT_EXPIRING', 'Certificate expiring', 'not renewed yet: 14 and 7 days before, then daily from 3'],
     ['CERT_EXPIRED', 'Certificate expired', 'the key server refuses this server until it is paired again'],
-    ['CERT_RENEWED', 'Certificate renewed', 'renewed on its own, before it expired'],
-    ['CLOCK', 'Clocks differ', 'the daily check found this server\'s clock more than 5 minutes off the key server\'s']];
+    ['CERT_RENEWED', 'Certificate renewed', 'renewed on its own, before it expired']];
   (function () {
     var body = $('#rk-nbody'), hid = $('#rk-n-hidden');
     NOTIFICATIONS.forEach(function (n) {
@@ -249,6 +255,7 @@ html.Theme--white #remote-keyfile .rk-table input[type=button], html.Theme--blac
       body.appendChild(tr);
     });
   })();
+  var logset = ui.section({ id: 'rk-lg', settings: cfg, save: saveVia('save'), saved: render, fields: [F('#rk-log-days', 'LOG_CLEAR_DAYS', '30')] });
   var notify = ui.section({ id: 'rk-nt', settings: cfg, save: saveVia('save'), saved: render, draw: drawChecks,
     fields: [].concat.apply([], NOTIFICATIONS.filter(function (n) { return n.length > 1; }).map(function (n) {
       var k = 'NOTIFY_' + n[0], id = n[0].toLowerCase().replace(/_/g, '-');

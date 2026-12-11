@@ -28,11 +28,11 @@ const LOG     = '/var/log/remote-keyfile.log';
 const VAR_INI = '/var/local/emhttp/var.ini';
 const DEFAULTS = ['ENABLED' => 'yes', 'SERVER_HOST' => '', 'SERVER_PORT' => '8443', 'ATTEMPT_TIMEOUT' => '3', 'RETRY_FOR' => '300', 'RETRY_INTERVAL' => '5',
                   'LATE_START' => 'yes', 'NOTIFY_FAIL' => 'browser,email,agents', 'NOTIFY_WARN' => 'browser,email', 'NOTIFY_OK' => '',
-                  'KEYFILE_MINUTES' => '5', 'CHECK_FIRST' => 'no'];
+                  'KEYFILE_MINUTES' => '5', 'CHECK_FIRST' => 'no', 'LOG_CLEAR_DAYS' => '30'];
 /* Each notification's own channels; one not set yet follows its kind (NOTIFY_FAIL / WARN / OK). Same list as the script. */
 const NOTIFY_EVENTS = ['WAITING' => 'WARN', 'NOT_APPROVED' => 'FAIL', 'UNREACHABLE' => 'FAIL', 'NOT_RECEIVED' => 'FAIL',
                        'NOT_FETCHED' => 'FAIL', 'WRONG' => 'FAIL', 'NOT_STARTED' => 'FAIL', 'STARTED' => 'OK',
-                       'CERT_EXPIRING' => 'WARN', 'CERT_EXPIRED' => 'FAIL', 'CERT_RENEWED' => 'OK', 'CLOCK' => 'WARN'];
+                       'CERT_EXPIRING' => 'WARN', 'CERT_EXPIRED' => 'FAIL', 'CERT_RENEWED' => 'OK'];
 const LEVELS = ['FAIL' => 'alert', 'WARN' => 'warning', 'OK' => 'normal'];   /* Unraid's importance per kind */
 function conf_keys() {
     $k = array_keys(DEFAULTS);
@@ -165,6 +165,8 @@ if ($action === 'save') {
     $c['RETRY_FOR'] = num($c, 'RETRY_FOR', 0, 3600, 'Keep retrying for (seconds)');
     $c['RETRY_INTERVAL'] = num($c, 'RETRY_INTERVAL', 1, 300, 'The retry interval (seconds)');
     $c['KEYFILE_MINUTES'] = num($c, 'KEYFILE_MINUTES', 1, 60, 'Delete the keyfile after (minutes)');
+    $c['LOG_CLEAR_DAYS'] = (string)($_POST['LOG_CLEAR_DAYS'] ?? $c['LOG_CLEAR_DAYS']);
+    if (!in_array($c['LOG_CLEAR_DAYS'], ['1', '5', '10', '30'], true)) fail('Clear log entries older than: choose 1, 5, 10 or 30 days');
     $c['ENABLED'] = $_POST['ENABLED'] ?? $c['ENABLED'];
     if (!in_array($c['ENABLED'], ['yes', 'no'], true)) fail('Enabled must be Yes or No');
     $c['LATE_START'] = $_POST['LATE_START'] ?? $c['LATE_START'];
