@@ -73,6 +73,15 @@ printf '%s\n' "$pass" | K add smoke --bundle 2>/dev/null | docker exec -i "$node
 expect "bundle installed" "installed the client bundle" "$(P install-bundle /cfg/bundle 2>&1)"
 docker exec "$node" sed -i 's/^\(NOTIFY_[A-Z]*\)=.*/\1="off"/' /cfg/remote-keyfile.cfg
 expect "check: connected" "^Connected to keyserver.test:8443" "$(P check-server 2>&1)"
+# Clocks: the containers share the host's clock, so the plugin's is faked with REMOTE_KEYFILE_NOW
+PN() { docker exec -i -e REMOTE_KEYFILE_DIR=/cfg -e REMOTE_KEYFILE_LOG=/cfg/log -e REMOTE_KEYFILE_NOW="$(( $(date +%s) + $1 ))" "$node" bash "$script" "${@:2}"; }
+is "clock: no warning when they agree" [ -z "$(P check-server 2>&1 | grep -i clock)" ]
+expect "clock: 2 h ahead warned" "Warning: this server's clock is 2 h 0 min ahead of the key server's" "$(PN 7200 check-server 2>&1)"
+expect "clock: 3 days behind warned" "clock is 3 days behind the key server's" "$(PN -259200 check-server 2>&1)"
+is "clock: under 5 min not warned" [ -z "$(PN 200 check-server 2>&1 | grep -i clock)" ]
+rc=0; out=$(PN $((400 * 86400)) auto-renew 2>&1) || rc=$?
+expect "clock: expired only by this clock: not called expired" "^0$" "$rc$(grep -i expired <<< "$out")"
+is "clock: the daily check logs the warning" log_has "WARNING clock: this server's clock is 400 days ahead"
 expect "flash backup: key ignored, CA kept" "^ca.pem$" "$(docker exec "$node" sh -c 'cd /cfg && git init -q . && git add -A && git ls-files; rm -rf .git')"
 is "flash backup: client.pem not added" [ -z "$(docker exec "$node" sh -c 'cd /cfg && git init -q . && git add -A && git ls-files client.pem; rm -rf .git')" ]
 expect "test: fetched and decrypted" "passphrase received and decrypted" "$(P test 2>&1)"

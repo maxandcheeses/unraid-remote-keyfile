@@ -280,6 +280,7 @@ the whole column), and choose its importance in Unraid: *Alert*, *Warning* or *N
 | Certificate expiring (not renewed yet) | browser, email | warning |
 | Certificate expired | browser, email, agents | alert |
 | Certificate renewed | none | normal |
+| Clocks differ (the daily check found this server's clock more than 5 minutes off the key server's) | browser, email | warning |
 
 *Browser* is the popup and the list under the bell. *Email* and *agents* (Discord, Pushover, Telegram and
 others) are delivered as set up under Settings → Notifications; the page warns if a ticked one isn't set up.
@@ -293,6 +294,11 @@ notification warns if that keeps failing (14 and 7 days before, then daily from 
 then the server has to pair again. On the key server, a server can be set to need approval for each
 renewal: in its last days the plugin asks, the request shows on the key server's page (and in Discord, Slack or
 Telegram, if set up), and the plugin keeps asking until it is approved (240 minutes by default). **Renew** allows one at any time.
+
+**Clocks:** certificates are checked against each side's clock, so a wrong clock (for example before NTP has set
+it) makes a valid certificate look not yet valid or expired. The plugin reads the key server's time from its
+replies; when the two differ by more than 5 minutes, Test and Check server say so, the log records it, and the
+daily check sends a *Clocks differ* notification. It never stops the passphrase being fetched.
 
 **CA rollover:** the key server's CA (20 years by default) is replaced on its own before it expires. The
 daily job collects the new CA and the key server switches once every server has it. Nothing to do, unless a

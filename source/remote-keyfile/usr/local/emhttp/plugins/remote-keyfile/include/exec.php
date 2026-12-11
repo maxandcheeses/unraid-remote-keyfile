@@ -32,7 +32,7 @@ const DEFAULTS = ['ENABLED' => 'yes', 'SERVER_HOST' => '', 'SERVER_PORT' => '844
 /* Each notification's own channels; one not set yet follows its kind (NOTIFY_FAIL / WARN / OK). Same list as the script. */
 const NOTIFY_EVENTS = ['WAITING' => 'WARN', 'NOT_APPROVED' => 'FAIL', 'UNREACHABLE' => 'FAIL', 'NOT_RECEIVED' => 'FAIL',
                        'NOT_FETCHED' => 'FAIL', 'WRONG' => 'FAIL', 'NOT_STARTED' => 'FAIL', 'STARTED' => 'OK',
-                       'CERT_EXPIRING' => 'WARN', 'CERT_EXPIRED' => 'FAIL', 'CERT_RENEWED' => 'OK'];
+                       'CERT_EXPIRING' => 'WARN', 'CERT_EXPIRED' => 'FAIL', 'CERT_RENEWED' => 'OK', 'CLOCK' => 'WARN'];
 const LEVELS = ['FAIL' => 'alert', 'WARN' => 'warning', 'OK' => 'normal'];   /* Unraid's importance per kind */
 function conf_keys() {
     $k = array_keys(DEFAULTS);

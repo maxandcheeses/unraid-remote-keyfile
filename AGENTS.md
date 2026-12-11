@@ -270,5 +270,9 @@ normal; default from its kind). Call `notify EVENT subject text`. `fetch_key` re
 denied, declined or expired the request (Not approved), 2 for other refusals (Passphrase not received).
 The worker writes its current step to `/tmp/remote-keyfile-step` (`step`, shown on the page); `remote-keyfile
 cancel` (the page's Cancel fetch) stops it while the array is still stopped and leaves no keyfile or request.
+Clocks: `check_server` reads the key server's time from the `Date` header (`header_time`; after a TLS failure,
+`server_time` asks without certificates) and `clock_msg` warns past `CLOCK_SKEW_MAX` (300 s); warn only, never
+refuse. `expired_msg` doesn't call a certificate expired that the key server's clock says is still valid. The daily
+check sends `CLOCK`. Use `now_s` (not `date +%s`) for certificate dates: the smoke test fakes it with `REMOTE_KEYFILE_NOW`.
 Starting the array: `emcmd "cmdStart=Start&startState=<mdState>"`, as Unraid's Start button; without startState
 emhttpd refuses with "stale configuration".
