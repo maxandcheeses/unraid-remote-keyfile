@@ -280,10 +280,12 @@ the whole column), and choose its importance in Unraid: *Alert*, *Warning* or *N
 | Certificate expiring (not renewed yet) | browser, email | warning |
 | Certificate expired | browser, email, agents | alert |
 | Certificate renewed | none | normal |
-| Clocks differ (the daily check found this server's clock more than 5 minutes off the key server's) | browser, email | warning |
 
 *Browser* is the popup and the list under the bell. *Email* and *agents* (Discord, Pushover, Telegram and
 others) are delivered as set up under Settings → Notifications; the page warns if a ticked one isn't set up.
+
+**Log:** the plugin's log (on the plugin page, and in the system log tagged `remote-keyfile`) keeps its entries for
+1, 5, 10 or 30 days (Settings, Log; 30 by default): the daily check clears older ones. *Clear log* empties it at once.
 
 ## Certificates
 
@@ -298,7 +300,8 @@ Telegram, if set up), and the plugin keeps asking until it is approved (240 minu
 **Clocks:** certificates are checked against each side's clock, so a wrong clock (for example before NTP has set
 it) makes a valid certificate look not yet valid or expired. The plugin reads the key server's time from its
 replies; when the two differ by more than 5 minutes, Test and Check server say so, the log records it, and the
-daily check sends a *Clocks differ* notification. It never stops the passphrase being fetched.
+daily check sends a *Clocks differ* warning through Unraid's own channels for warnings (Settings → Notifications).
+It never stops the passphrase being fetched.
 
 **CA rollover:** the key server's CA (20 years by default) is replaced on its own before it expires. The
 daily job collects the new CA and the key server switches once every server has it. Nothing to do, unless a

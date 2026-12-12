@@ -82,6 +82,16 @@ is "clock: under 5 min not warned" [ -z "$(PN 200 check-server 2>&1 | grep -i cl
 rc=0; out=$(PN $((400 * 86400)) auto-renew 2>&1) || rc=$?
 expect "clock: expired only by this clock: not called expired" "^0$" "$rc$(grep -i expired <<< "$out")"
 is "clock: the daily check logs the warning" log_has "WARNING clock: this server's clock is 400 days ahead"
+# Log schedule: the daily job clears entries older than LOG_CLEAR_DAYS
+docker exec "$node" sh -c 'd=$(date -d "-7 days" "+%Y-%m-%d %H:%M:%S"); { echo "$d smoke-old-entry"; cat /cfg/log; } > /cfg/log.n && mv /cfg/log.n /cfg/log
+  echo "$(date "+%Y-%m-%d %H:%M:%S") smoke-new-entry" >> /cfg/log; echo LOG_CLEAR_DAYS=\"10\" >> /cfg/remote-keyfile.cfg'
+P auto-renew >/dev/null 2>&1 || true
+is "log: 10 days keeps a 7-day-old entry" log_has smoke-old-entry
+docker exec "$node" sed -i 's/^LOG_CLEAR_DAYS=.*/LOG_CLEAR_DAYS="5"/' /cfg/remote-keyfile.cfg
+P auto-renew >/dev/null 2>&1 || true
+is "log: 5 days clears it" [ "$(node_log | grep -c smoke-old-entry)" = 0 ]
+is "...and keeps today's" log_has smoke-new-entry
+docker exec "$node" sed -i '/^LOG_CLEAR_DAYS=/d' /cfg/remote-keyfile.cfg
 expect "flash backup: key ignored, CA kept" "^ca.pem$" "$(docker exec "$node" sh -c 'cd /cfg && git init -q . && git add -A && git ls-files; rm -rf .git')"
 is "flash backup: client.pem not added" [ -z "$(docker exec "$node" sh -c 'cd /cfg && git init -q . && git add -A && git ls-files client.pem; rm -rf .git')" ]
 expect "test: fetched and decrypted" "passphrase received and decrypted" "$(P test 2>&1)"
